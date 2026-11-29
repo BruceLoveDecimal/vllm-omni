@@ -44,6 +44,8 @@ logger = init_logger(__name__)
 
 #: Chunks between aggregate route summaries in the log.
 _LOG_INTERVAL_CHUNKS = 32
+#: Smallest valid pool fraction; a pool raises it to admit one session.
+_PROBE_MEMORY_FRACTION = 1e-9
 
 
 class BaseARDiffusionSpeculator(ABC):
@@ -102,11 +104,61 @@ class BaseARDiffusionSpeculator(ABC):
             return session_capacity
         if spec.segmented is not None:
             raise ValueError("Speculative AR-Diffusion does not support segmented KV.")
-        # The target pool already applied the deployment's memory fraction;
-        # the draft only needs room for the sessions the target admitted.
-        config = dataclasses.replace(target_cache.config, gpu_memory_fraction=1.0)
-        self.draft_kv_cache = ARDiffusionKVCache(
-            config,
+        # The pool turns its whole budget into pages, so the draft budget is
+        # sized to the sessions the target admitted rather than to the free
+        # memory left after the target pool; the rest stays for activations.
+        # A host-only probe at the smallest fraction admits exactly one
+        # session and reports its footprint; sessions after the first need
+        # no more, because scratch is shared.
+        probe = self._build_draft_kv_cache(
+            spec,
+            target_cache,
+            gpu_memory_fraction=_PROBE_MEMORY_FRACTION,
+            available_bytes=available_bytes,
+            session_capacity=1,
+            device=None,
+        )
+        budget_bytes = probe.memory_budget_bytes * session_capacity
+        if budget_bytes < available_bytes:
+            fraction = budget_bytes / available_bytes
+        else:
+            fraction = 1.0
+        if allocate_tensors:
+            device = target_cache.device
+        else:
+            device = None
+        self.draft_kv_cache = self._build_draft_kv_cache(
+            spec,
+            target_cache,
+            gpu_memory_fraction=fraction,
+            available_bytes=available_bytes,
+            session_capacity=session_capacity,
+            device=device,
+        )
+        self._draft_kv_spec = spec
+        capacity = min(session_capacity, self.draft_kv_cache.session_capacity)
+        logger.info(
+            "AR-Diffusion speculative draft KV: method=%s layers=%d local_kv_heads=%d head_size=%d capacity=%d",
+            self.config.method,
+            spec.num_layers,
+            spec.num_kv_heads,
+            spec.head_size,
+            capacity,
+        )
+        return capacity
+
+    @staticmethod
+    def _build_draft_kv_cache(
+        spec: ARDiffusionKVCacheSpec,
+        target_cache: ARDiffusionKVCache,
+        *,
+        gpu_memory_fraction: float,
+        available_bytes: int,
+        session_capacity: int,
+        device: torch.device | None,
+    ) -> ARDiffusionKVCache:
+        return ARDiffusionKVCache(
+            dataclasses.replace(target_cache.config, gpu_memory_fraction=gpu_memory_fraction),
             num_layers=spec.num_layers,
             num_kv_heads=spec.num_kv_heads,
             head_size=spec.head_size,
@@ -122,19 +174,8 @@ class BaseARDiffusionSpeculator(ABC):
             frames_per_block=spec.frames_per_block,
             max_scratch_tokens_per_branch=spec.max_scratch_tokens_per_branch,
             model_owned_state_bytes_per_session=spec.model_owned_state_bytes_per_session,
-            device=target_cache.device if allocate_tensors else None,
+            device=device,
         )
-        self._draft_kv_spec = spec
-        capacity = min(session_capacity, self.draft_kv_cache.session_capacity)
-        logger.info(
-            "AR-Diffusion speculative draft KV: method=%s layers=%d local_kv_heads=%d head_size=%d capacity=%d",
-            self.config.method,
-            spec.num_layers,
-            spec.num_kv_heads,
-            spec.head_size,
-            capacity,
-        )
-        return capacity
 
     @contextmanager
     def bind_session(self, session_id: str) -> Iterator[None]:

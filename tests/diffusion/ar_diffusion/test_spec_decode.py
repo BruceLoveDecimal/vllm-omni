@@ -356,6 +356,14 @@ def test_runner_allocates_a_draft_pool_with_the_draft_geometry():
     assert runner._session_capacity == min(runner.kv_cache.session_capacity, draft_cache.session_capacity)
 
 
+def test_draft_pool_is_sized_to_the_admitted_sessions_not_to_free_memory():
+    runner = make_runner(CapablePipeline(target_spec()), available_bytes=1 << 30)
+    draft_cache = runner.speculator.draft_kv_cache
+    assert draft_cache.session_capacity == runner.kv_cache.session_capacity
+    # Pages for two sessions plus shared scratch, not a gigabyte of pages.
+    assert draft_cache.memory_budget_bytes < (1 << 30) // 10
+
+
 def test_session_capacity_is_limited_by_the_draft_pool():
     runner = make_runner(CapablePipeline(target_spec()), method="test_greedy_draft")
     assert runner.kv_cache.session_capacity == 2
