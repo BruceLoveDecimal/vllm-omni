@@ -181,7 +181,9 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
                 reference_kv_compact=reference_kv_compact,
                 vdn_window=vdn_window,
             )
-        if reference_kv_state is not None or reference_kv_layer_index is not None or reference_kv_compact:
+        # MiniMax-H3 DiT blocks always pass their layer index; it only selects a
+        # cache slot when a reference-KV state is present, so it is not a reuse request.
+        if reference_kv_state is not None or reference_kv_compact:
             raise ValueError("TaoMate-H3 streaming attention does not support reference KV reuse")
         if vdn_window is not None:
             raise ValueError("TaoMate-H3 streaming attention does not support VDN windows")
