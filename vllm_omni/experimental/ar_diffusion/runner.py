@@ -6,7 +6,7 @@ import dataclasses
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +35,10 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCa
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVCache, NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
+from vllm_omni.experimental.ar_diffusion.spec_decode.speculator import (
+    BaseARDiffusionSpeculator,
+    build_ar_diffusion_speculator,
+)
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.platforms import current_omni_platform
 
@@ -121,6 +125,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     """
 
     _WARMUP_SID = "__ardiffusion_warmup__"
+    #: Draft-and-verify chunk generation; ``None`` unless the deployment
+    #: configures ``ar_diffusion_speculative_config``.
+    speculator: BaseARDiffusionSpeculator | None = None
 
     def __init__(self, vllm_config: object, od_config: OmniDiffusionConfig, device: torch.device) -> None:
         super().__init__(vllm_config, od_config, device)
@@ -138,6 +145,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         # modes instead of one entry per denoise step.
         self._stepwise_chunk_started: dict[str, float] = {}
         self._active_stepwise_request_id: str | None = None
+        # Optional draft-and-verify chunk generation, configured like vLLM
+        # speculative decoding and owned next to the target KV pool.
+        self.speculator = build_ar_diffusion_speculator(od_config, device)
 
     @staticmethod
     def _require_capability(pipeline: object) -> SupportsARDiffusionPipeline:
@@ -166,6 +176,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         )
         if self.pipeline is None:
             return
+        if self.speculator is not None:
+            self.speculator.load_model(self.pipeline)
         self._preallocate_kv_cache()
         # The rollout warmup exists for CUDA graph capture, but a pipeline may
         # also want it in eager mode (first-request kernel selection, lazy
@@ -255,6 +267,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         # Which pool to build. Request vs step execution is chosen by the caller.
         if isinstance(self.pipeline, SupportsARDiffusionNoisyKV):
+            if self.speculator is not None:
+                raise ValueError("Speculative AR-Diffusion requires the paged KV backend, not noisy KV.")
             self._preallocate_noisy_kv(self.pipeline, available_bytes=available_bytes)
             return
         max_num_seqs = int(getattr(self.od_config, "max_num_seqs", 1) or 1)
@@ -329,6 +343,18 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             device=self.device,
         )
         self._session_capacity = self.kv_cache.session_capacity
+        if self.speculator is not None:
+            if available_bytes is None:
+                draft_available_bytes = self._available_memory_bytes()
+            else:
+                draft_available_bytes = available_bytes
+            self._session_capacity = self.speculator.allocate_kv_cache(
+                self.kv_cache,
+                spec,
+                session_capacity=self._session_capacity,
+                available_bytes=draft_available_bytes,
+                allocate_tensors=self.device is not None,
+            )
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
             "tokens/frame=%d frames/block=%d window=%d sink=%d kv_branches=%s cross=%s "
@@ -387,6 +413,11 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                     capability.reset_ar_diffusion_session(session_id)
                 else:
                     capability.close_ar_diffusion_session(session_id)
+            except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
+                errors.append(exc)
+        if self.speculator is not None:
+            try:
+                self.speculator.release_session(session_id)
             except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
                 errors.append(exc)
         # Noisy PP sessions share the same outer session_id; reset/close must drop them too.
@@ -454,12 +485,20 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if capability is None:
             raise RuntimeError("AR-Diffusion capability missing after KV cache initialization")
         state = self._get_or_create_session(session_id)
+        speculator = self.speculator
+        draft_binding: AbstractContextManager[None]
         try:
-            with capability.bind_ar_diffusion_state(session_id, state):
+            if speculator is not None:
+                draft_binding = speculator.bind_session(session_id)
+            else:
+                draft_binding = nullcontext()
+            with capability.bind_ar_diffusion_state(session_id, state), draft_binding:
                 yield
             if synchronize:
                 current_omni_platform.synchronize()
                 state.finish_request(session_id)
+                if speculator is not None:
+                    speculator.finish_request(session_id)
         except Exception:
             self._release_session(
                 session_id,
@@ -833,6 +872,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 current_omni_platform.synchronize()
                 if not errored:
                     self._sessions[session_id].finish_request(session_id)
+                    if self.speculator is not None:
+                        self.speculator.finish_request(session_id)
         except Exception:
             self._fail_closed_stepwise(request_id)
             raise

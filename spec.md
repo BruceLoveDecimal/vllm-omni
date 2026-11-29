@@ -2,7 +2,7 @@
 
 - 分支：`feat/specwm_spec`（基于 `origin/main` `161e0044b`）
 - 论文：SpecWM, arXiv:2611.26211v1（2026-11-19）；主页 <https://mair-lab-hust.github.io/SpecWM/>；代码标注 "coming soon"，以下实现细节均来自论文正文，补充材料未读到
-- 状态：设计草案，未写代码，未上 GPU
+- 状态：P0 已实现（LingBot separate-weights，同步），仅 CPU 验证，未上 GPU；实现说明见 §11
 
 ## 1. 要解决什么
 
@@ -125,7 +125,8 @@ class SupportsSpeculativeChunk(Protocol):
 | 路由 | draft (1.3B) | target (14B) |
 | --- | --- | --- |
 | A | 4 + 1 commit | 1 probe + 1 commit = **2** |
-| F(ℓ) | 4 + 1 | 1 + (ℓ−1) + 1 |
+| F(1) | 4 + 1 | 1 + 1 |
+| F(ℓ≥2) | 4 + 1 | 1 + ℓ + 1（按式 (7) 从对齐状态重跑 ℓ 个阶段） |
 | R | 4 + 1 | 1 + 4 + 1 = 6 |
 | T | 0 + 1 commit | 4 + 1 = 5 |
 
@@ -140,8 +141,7 @@ target-only 每个 chunk 是 5 次前向。说明：
 
 - 一个 pipeline 同时持有两份 transformer，或者同权重时只有一份，共用同一组 GPU/SP group，走 request 模式的 `forward()`。
 - 显存估算（bf16）：14B 约 28 GiB，1.3B 约 2.6 GiB，外加两份 KV pool，单张 80/96G 卡可放下。
-- 首个落地对象选 **Hy-Nomas 自推测**（draft 4 步、target 8 步，权重已在仓库支持范围内，单 pool），用它验证控制器、调度和打分。
-- LingBot 的 1.3B causal-fast 权重在 main 和 recipes 中都**不存在**，只有 `robbyant/lingbot-world-v2-14b-causal-fast-diffusers`。见 §8 风险 1。
+- ~~首个落地对象选 Hy-Nomas 自推测~~。更正：`robbyant/lingbot-world-v2-1.3b-causal-fast` 已在 HF 发布（原始 Wan 键名、无 config.json，30 层 / dim 1536 / 12 头 / ffn 8960），因此 P0 先做 LingBot 1.3B→14B，与论文主实验同一对模型。Hy-Nomas 自推测作为第二个适配器。
 
 ### P1：draft/verify 流水线重叠
 
@@ -198,7 +198,7 @@ model_config:
 
 ## 8. 风险与未决问题
 
-1. **LingBot 1.3B draft 权重未发布**（仓库只支持 14B causal-fast）。如果拿不到，LingBot 只能做同权重的"少步数 draft"。但 causal-fast 已经是 4 步蒸馏，再减步数质量会掉多少不清楚，需要先实测 1 步和 2 步 draft 的 e 分布，再判断有没有收益空间。
+1. ~~LingBot 1.3B draft 权重未发布~~：已发布于 `robbyant/lingbot-world-v2-1.3b-causal-fast`。仍未确认的是：它是否按与 14B 相同的 3 帧 block / 18 帧窗口 / 9 帧 sink 训练（实现中 draft 沿用 target 的这些设置），需要 GPU 上先看 draft-only 的画质。
 2. **chunk 大小不一致**：论文 LingBot 配置为每个 chunk 4 个 latent 帧、18 帧窗口、6 帧 sink；main 上 LingBot 为每个 block 3 帧。阈值和调度节奏都需要按 main 的配置重新标定，不能直接搬论文数字。
 3. 补充材料里还有两处细节未读到：
    - 控制切换的精确判定规则，论文原话是 "controls or navigation-turn metadata"。
@@ -237,3 +237,22 @@ model_config:
 4. GPU 跑正确性锚点、标定和 A/B 测试。
 5. LingBot 适配器（separate_weights）：probe/transition/commit 复用 `LingBotDMDBlockRunner`，第二份 transformer 和 text KV 按 role 区分。依赖风险 1。
 6. 文档：在 `docs/design/feature/realtime_ar_diffusion.md` 中补一节 speculative，说明配置字段和兼容性矩阵。
+
+## 11. P0 实现说明（与上文设计的差异）
+
+接入方式仿照仓库内 spec decode（vLLM MRv2 的 `SpeculatorConfig` + `BaseSpeculator`，Higgs Audio v3 同款）：
+
+| vLLM spec decode | 本实现 |
+| --- | --- |
+| `speculative_config={method, model, ...}` | `model_config.ar_diffusion_speculative_config`（与 `ar_diffusion_kv_config` 并列，免去 CLI/stage 参数透传） |
+| `SpeculatorConfig.speculator_class` + `register_speculative_method` | `ARDiffusionSpeculatorConfig` + `register_ar_diffusion_speculative_method`；内置 `lingbot_world_draft` 以 qualname 惰性解析 |
+| runner 持有 `self.speculator`，加载草稿、分配 draft KV | `ARDiffusionModelRunner.speculator`：`load_model` 前加载草稿；目标池之后分配 draft 池，容量取两池最小值 |
+| rejection sampler | `spec_decode/router.py`：打分、A/F/R/T 路由、3→2→1、burst fallback |
+| `bind_model_state`（Higgs 挂到 model state） | LingBot speculator 替换 pipeline 的 `_dmd_block_runner`，**pipeline 文件零改动** |
+
+- 对实时世界模型的改动面：`runner.py` +45 行（构造、加载、分配、bind/finish/release 四个钩子）；LingBot 只新增 `spec_config.py` / `spec_decode.py`。
+- 请求模式和 stepwise 走同一条接缝：pipeline 仍按 4 步调用 `probe_step` / `apply_transition`。绑定会话时前 3 次只记录输入、按原生顺序从请求 generator 抽重加噪噪声，第 4 次 transition 一次性跑完推测；`commit_block_kv` 同时提交 target 和 draft。
+- draft 直接用 target 的 η 与 ε 采样，因此 draft 各阶段输入本身就对齐到 target 噪声网格（式 3 的插值在同一 4 步 DMD 表下退化为恒等）。由此 τ=0 与 target-only、τ=∞ 与 draft-only 逐位一致，已由 CPU 测试（假 transformer）验证。
+- §4.1 的 5 原语收敛为 `SpeculativeChunkOps(propose, probe, refine, generate)`；`commit` 留在模型侧的 commit 路径里。
+- 推测元数据暂未写入输出 metadata（避免改 pipeline），只在日志中按 chunk 记 debug、每 32 chunk 汇总路由分布。
+- 未做：draft/verify 重叠（P1）、Hy-Nomas 适配器、阈值标定脚本、GPU 验证。

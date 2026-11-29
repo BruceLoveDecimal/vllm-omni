@@ -358,3 +358,56 @@ Measure allocator memory and E2E latency separately for the actual chunk sizes.
 
 This is a method transfer, not a reproduction of the paper's benchmark.
 Quality and performance claims need E2E results for the exact revision.
+
+## Experimental speculative chunks (SpecWM)
+
+`model_config.ar_diffusion_speculative_config` enables draft-and-verify chunk
+generation following [SpecWM](https://arxiv.org/abs/2611.26211). It is
+configured like vLLM speculative decoding: a `method` names a registered
+`ARDiffusionSpeculatorConfig`, whose `speculator_class` is resolved only when
+the method is selected.
+
+```yaml
+model_config:
+  ar_diffusion_speculative_config:
+    method: lingbot_world_draft
+    model: robbyant/lingbot-world-v2-1.3b-causal-fast
+    tau_accept: 0.24          # calibrate per draft/target pair and resolution
+    tau_reject: 0.27
+    refine_schedule: [3, 2, 1]
+    burst_reject_count: 2     # 0 disables the target-only fallback
+    burst_fallback_chunks: 4
+    transition_tolerance: 0.1
+```
+
+- **Routing:** the draft generates the chunk with the target's initial and
+  re-noise samples. The target runs once at its final stage on the draft's
+  final-stage input. The relative L1 error between both clean latents accepts
+  the draft (`< tau_accept`), refines it with `refine_schedule[age]` target
+  stages (`< tau_reject`; one stage commits the probe itself), or regenerates
+  it with the native target sampler. `age` counts chunks since the last
+  control transition; the first chunk is one. `burst_reject_count`
+  consecutive rejections run the next `burst_fallback_chunks` chunks
+  target-only.
+- **Runner hooks:** the runner builds the speculator, lets it load the draft
+  before KV preallocation, allocates the draft pool after the target pool
+  and admits only the sessions both pools hold. Session binding, completion,
+  reset, close, LRU eviction and fail-closed cleanup reach the draft pool
+  through the same paths as the target pool.
+- **KV:** noisy probes and refinement only write scratch. The selected latent
+  is committed with the existing clean forward into both caches, so no
+  rollback is needed.
+- **LingBot:** the speculator replaces the pipeline's DMD block runner. Request
+  mode and stepwise execution drive it through the unchanged probe,
+  transition and commit calls; the final transition produces the selected
+  block. A control transition is a relative change of the block's camera
+  conditioning above `transition_tolerance`. The draft must share the
+  target's patching, text width, frame block and attention window. Last-step
+  KV reuse, first-block KV sharing and WorldKV are rejected.
+- **Equivalence:** `tau_accept = tau_reject = 0` reproduces target-only output
+  and `.inf` reproduces draft-only output for the same request generator.
+  CPU tests check both with fake transformers.
+
+The draft and target run sequentially on the same devices; the paper's
+draft/verify overlap is not implemented. Thresholds, speedup and quality need
+GPU calibration and matched end-to-end measurements before use.
