@@ -17,6 +17,7 @@ capability is (12, x) we therefore override ``BLOCK_K`` to 64 at dispatch time.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -27,13 +28,18 @@ from vllm.triton_utils import tldevice as libdevice
 from vllm_omni.platforms import current_omni_platform
 
 
-def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) to work around a Triton 3.x compiler bug."""
-    if device.type == "cuda":
-        major, _ = torch.cuda.get_device_capability(device)
+@lru_cache(maxsize=16)
+def _safe_block_k_cached(device_type: str, device_index: int | None) -> int:
+    if device_type == "cuda":
+        major, _ = torch.cuda.get_device_capability(device_index)
         if major >= 12:
             return 64
     return 128
+
+
+def _safe_block_k(device: torch.device) -> int:
+    """Return 64 on Blackwell (sm_120+) to work around a Triton 3.x compiler bug."""
+    return _safe_block_k_cached(device.type, device.index)
 
 
 class ExpertRouting(NamedTuple):

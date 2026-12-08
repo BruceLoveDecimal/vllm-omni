@@ -24,8 +24,10 @@ from .utils import (
     ViduS3EditingRefinerRequest,
     gather_sequence,
     heads_to_sequence,
+    heads_to_sequence_async,
     sequence_counts,
     sequence_to_heads,
+    sequence_to_heads_async,
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
@@ -281,24 +283,122 @@ class RefinerAttention(nn.Module):
                 RMSNorm(self.head_dim, dtype=torch.bfloat16),
             )
 
+    def _project_qkv_local(self, value: Tensor, projection: Int8Linear | nn.Linear) -> Tensor:
+        return projection(value).unflatten(-1, (self.heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
+
     def project_qkv(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
-        qkv = projection(value).unflatten(-1, (self.heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
+        qkv = self._project_qkv_local(value, projection)
         return sequence_to_heads(qkv, counts, self.cp_group)
 
     def project_output(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
+    @staticmethod
+    def _merge_chunked_s2h(
+        r0: Tensor,
+        r1: Tensor,
+        counts: tuple[int, ...],
+        c0: tuple[int, ...],
+        c1: tuple[int, ...],
+    ) -> Tensor:
+        size = len(counts)
+        tail = r0.shape[1:]
+        if min(counts) == max(counts):
+            w, w0, w1 = counts[0], c0[0], c1[0]
+            full = r0.new_empty((size, w, *tail))
+            full[:, :w0].copy_(r0.view(size, w0, *tail))
+            full[:, w0:].copy_(r1.view(size, w1, *tail))
+            return full.flatten(0, 1)
+        full = r0.new_empty((sum(counts), *tail))
+        o = o0 = o1 = 0
+        for a, b in zip(c0, c1, strict=True):
+            full[o : o + a].copy_(r0[o0 : o0 + a])
+            full[o + a : o + a + b].copy_(r1[o1 : o1 + b])
+            o += a + b
+            o0 += a
+            o1 += b
+        return full
+
+    @staticmethod
+    def _split_for_h2s(
+        x: Tensor,
+        counts: tuple[int, ...],
+        c0: tuple[int, ...],
+        c1: tuple[int, ...],
+    ) -> tuple[Tensor, Tensor]:
+        size = len(counts)
+        tail = x.shape[1:]
+        if min(counts) == max(counts):
+            w, w0 = counts[0], c0[0]
+            view = x.view(size, w, *tail)
+            return view[:, :w0].reshape(size * w0, *tail), view[:, w0:].reshape(size * (w - w0), *tail)
+        p0, p1 = [], []
+        o = 0
+        for a, b in zip(c0, c1, strict=True):
+            p0.append(x[o : o + a])
+            p1.append(x[o + a : o + a + b])
+            o += a + b
+        return torch.cat(p0, dim=0), torch.cat(p1, dim=0)
+
+    def _project_output_overlapped(
+        self,
+        x_out: Tensor,
+        counts: tuple[int, ...],
+        audio_out: Tensor | None = None,
+        audio_counts: tuple[int, ...] | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
+        c0 = tuple(c // 2 for c in counts)
+        c1 = tuple(c - a for c, a in zip(counts, c0, strict=True))
+        x0, x1 = self._split_for_h2s(x_out, counts, c0, c1)
+        h0 = heads_to_sequence_async(x0, c0, self.cp_group)
+        h1 = heads_to_sequence_async(x1, c1, self.cp_group)
+        ha = (
+            heads_to_sequence_async(audio_out, audio_counts, self.cp_group)
+            if audio_out is not None and audio_counts is not None
+            else None
+        )
+        local0 = h0.wait()
+        proj0 = self.x_proj(local0.permute(2, 0, 1, 3).flatten(2))
+        local1 = h1.wait()
+        proj1 = self.x_proj(local1.permute(2, 0, 1, 3).flatten(2))
+        video_proj = torch.cat((proj0, proj1), dim=1)
+        audio_proj = None
+        if ha is not None:
+            local_a = ha.wait()
+            audio_proj = self.a_proj(local_a.permute(2, 0, 1, 3).flatten(2))
+        return video_proj, audio_proj
+
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.project_qkv(video, self.x_qkv, video_counts)
+        use_overlap = self.cp_group is not None and min(video_counts) >= 2 and video.is_cuda
+
+        if use_overlap:
+            c0 = tuple(c // 2 for c in video_counts)
+            c1 = tuple(c - a for c, a in zip(video_counts, c0, strict=True))
+            local0 = c0[dist.get_rank(self.cp_group)]
+            qkv0 = self._project_qkv_local(video[:, :local0], self.x_qkv)
+            h0 = sequence_to_heads_async(qkv0, c0, self.cp_group)
+            qkv1 = self._project_qkv_local(video[:, local0:], self.x_qkv)
+            h1 = sequence_to_heads_async(qkv1, c1, self.cp_group)
+            ha = None
+            audio_counts = None
+            if audio is not None:
+                audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
+                aqkv_local = self._project_qkv_local(audio, self.a_qkv)
+                ha = sequence_to_heads_async(aqkv_local, audio_counts, self.cp_group)
+            qkv = self._merge_chunked_s2h(h0.wait(), h1.wait(), video_counts, c0, c1)
+        else:
+            qkv = self.project_qkv(video, self.x_qkv, video_counts)
+            ha = None
+            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group) if audio is not None else None
+
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
         q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
         k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
         if audio is not None:
-            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-            aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
+            aqkv = ha.wait() if ha is not None else self.project_qkv(audio, self.a_qkv, audio_counts)
             aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
             aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
             ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
@@ -312,8 +412,12 @@ class RefinerAttention(nn.Module):
         # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
         out = F.scaled_dot_product_attention(q, k, v).permute(2, 1, 0, 3)
         if audio is None:
+            if use_overlap:
+                return self._project_output_overlapped(out, video_counts)
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
+        if use_overlap:
+            return self._project_output_overlapped(x_out, video_counts, a_out, audio_counts)
         return self.project_output(x_out, self.x_proj, video_counts), self.project_output(
             a_out, self.a_proj, audio_counts
         )

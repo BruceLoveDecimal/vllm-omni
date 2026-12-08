@@ -30,12 +30,16 @@ from .layers import (
     W4A8Linear,
 )
 from .utils import (
+    AsyncCollective,
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
     gather_heads,
     gather_sequence,
+    gather_sequence_async,
     heads_to_sequence,
+    heads_to_sequence_async,
     reduce_scatter_sequence,
+    reduce_scatter_sequence_async,
     sequence_counts,
     split_sequence,
 )
@@ -770,20 +774,31 @@ class MoE(nn.Module):
         shuffle_weighted_sum(values, output, routing.reverse_indices, weights)
         return output
 
-    def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
-        if counts is not None:
+    def forward(
+        self,
+        x: Tensor,
+        counts: tuple[int, ...] | None = None,
+        *,
+        gathered_handle: AsyncCollective | None = None,
+        async_rs: bool = False,
+    ) -> Tensor | AsyncCollective:
+        if gathered_handle is not None:
+            x = gathered_handle.wait()
+        elif counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
         if len(x) == 0:
-            return x
+            return AsyncCollective(x) if async_rs else x
         weights, indices = self.router(x)
         partial = self.run_experts(x, weights, indices)
         if counts is not None:
+            if async_rs:
+                return reduce_scatter_sequence_async(partial, counts, self.tp_group)
             return reduce_scatter_sequence(partial, counts, self.tp_group)
         # Replicated rows: every TP rank holds this token stream in full, so the
         # experts' partial sums are added instead of scattered back.
         if self.tp_group is not None:
             dist.all_reduce(partial, group=self.tp_group)
-        return partial
+        return AsyncCollective(partial) if async_rs else partial
 
     def editing_targets(self, x: Tensor, counts: tuple[int, ...]) -> Tensor:
         # Preserve the router layout: each rank's target rows precede its zero-filled source slots.
@@ -793,8 +808,7 @@ class MoE(nn.Module):
         equal_counts = min(counts) == max(counts)
         if equal_counts:
             paired = x.new_zeros((ranks, 2 * local, hidden))
-            targets = paired[:, :local]
-            targets.copy_(x.view(ranks, local, hidden))
+            paired[:, :local].copy_(x.view(ranks, local, hidden))
             paired = paired.flatten(0, 1)
         else:
             paired = x.new_zeros((sum(paired_counts), hidden))
@@ -813,12 +827,8 @@ class MoE(nn.Module):
             weights = torch.cat([weights[span] for span in target_slices])
             indices = torch.cat([indices[span] for span in target_slices])
         partial = self.run_experts(x, weights, indices)
-        if equal_counts:
-            targets.copy_(partial.view(ranks, local, hidden))
-        else:
-            for span, rows in zip(target_slices, partial.split(counts), strict=True):
-                paired[span].copy_(rows)
-        return reduce_scatter_sequence(paired, paired_counts, self.tp_group)[:local]
+        # Reduce-scatter only the active target rows instead of the 2x zero-padded paired buffer.
+        return reduce_scatter_sequence(partial, counts, self.tp_group)
 
 
 class GroupedMLP(nn.Module):
@@ -846,16 +856,27 @@ class MLP(nn.Module):
         if tp_group is not None:
             self.linear_fc1.tp_partition, self.linear_fc2.tp_partition = "column", "row"
 
-    def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
-        if counts is not None:
+    def forward(
+        self,
+        x: Tensor,
+        counts: tuple[int, ...] | None = None,
+        *,
+        gathered_handle: AsyncCollective | None = None,
+        async_rs: bool = False,
+    ) -> Tensor | AsyncCollective:
+        if gathered_handle is not None:
+            x = gathered_handle.wait()
+        elif counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
         out = self.linear_fc2(F.gelu(self.linear_fc1(x)))
         if self.tp_group is not None:
             if counts is not None:
+                if async_rs:
+                    return reduce_scatter_sequence_async(out, counts, self.tp_group)
                 return reduce_scatter_sequence(out, counts, self.tp_group)
             if len(out):
                 dist.all_reduce(out, group=self.tp_group)
-        return out
+        return AsyncCollective(out) if async_rs else out
 
 
 class MoEAttention(nn.Module):
@@ -939,27 +960,30 @@ class MoEAttention(nn.Module):
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        video = gather_sequence(video, video_counts, self.tp_group)
-        audio = gather_sequence(audio, audio_counts, self.tp_group)
-        if caption_kv is None:
-            caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
-            caption = gather_sequence(caption, caption_counts, self.tp_group)
+        caption_counts = sequence_counts(pos.caption_tokens, self.tp_group) if caption_kv is None else None
+        ref_counts = (
+            sequence_counts(sum(pos.reference_sizes), self.tp_group)
+            if reference_kv is None and pos.references is not None
+            else None
+        )
+
+        # Queue AllGathers on comm_stream so audio/caption/ref transfers overlap
+        # with video x_qkv, QK-RMSNorm, RoPE, and history KV assembly.
+        video_ag = gather_sequence_async(video, video_counts, self.tp_group)
+        audio_ag = gather_sequence_async(audio, audio_counts, self.tp_group)
+        caption_ag = (
+            gather_sequence_async(caption, caption_counts, self.tp_group) if caption_counts is not None else None
+        )
+        ref_ag = gather_sequence_async(refs, ref_counts, self.tp_group) if ref_counts is not None else None
+
+        video = video_ag.wait()
         qkv = self.x_qkv(video)
         q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
-        aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
-        if caption_kv is None:
-            cq, ck, cv = (x.contiguous() for x in self.c_qkv(caption).unflatten(-1, shape).unbind(-2))
-            cq, ck = self.c_q_layernorm(cq), self.c_k_layernorm(ck)
-            if caption_pending is not None:
-                caption_pending.append((ck, cv))
-        else:
-            ck, cv = caption_kv
         identity = self.r_embed.weight[0].to(q.dtype)
         q = apply_rotary(self.q_layernorm(q), pos.video) + identity
         k = apply_rotary(self.k_layernorm(raw_k), pos.video) + identity
-        aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
-        ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)
+
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
             hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
@@ -971,38 +995,62 @@ class MoEAttention(nn.Module):
             audio_keys.append(hak)
             audio_values.append(history_audio_value)
 
-        ref_out = None
+        audio = audio_ag.wait()
+        aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
+        aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
+        ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)
+
+        if caption_ag is not None:
+            caption = caption_ag.wait()
+            cq, ck, cv = (x.contiguous() for x in self.c_qkv(caption).unflatten(-1, shape).unbind(-2))
+            cq, ck = self.c_q_layernorm(cq), self.c_k_layernorm(ck)
+            if caption_pending is not None:
+                caption_pending.append((ck, cv))
+        else:
+            ck, cv = caption_kv
+
+        ref_h2s = None
         if reference_kv is not None:
             rk, rv = reference_kv
             video_keys.append(rk)
             video_values.append(rv)
-        elif pos.references is not None:
-            ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
-            refs = gather_sequence(refs, ref_counts, self.tp_group)
+        elif ref_ag is not None:
+            refs = ref_ag.wait()
             rq, rk, rv = (x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2))
-            identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
-            rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
+            ref_identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
+            rk = apply_rotary(self.k_layernorm(rk), pos.references) + ref_identity
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
             video_keys.append(rk)
             video_values.append(rv)
             if self.c_proj is not None:
-                rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity
+                rq = apply_rotary(self.q_layernorm(rq), pos.references) + ref_identity
                 # Keep each image's Q quantization boundary, as in RIST2V.
                 outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
-                ref_out = self.x_proj(heads_to_sequence(torch.cat(outputs), ref_counts, self.tp_group).flatten(1))
+                ref_h2s = heads_to_sequence_async(torch.cat(outputs), ref_counts, self.tp_group)
+
         video_keys.extend((k, ak, ck))
         video_values.extend((v, av, cv))
         audio_keys.extend((ak, ck))
         audio_values.extend((av, cv))
+
+        # Overlap video heads_to_sequence (All-to-All) with audio/caption SDPA & proj,
+        # and overlap audio/caption ReduceScatter with video/ref x_proj.
         out = self.attend(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
-        video_out = self.x_proj(heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1))
-        out = self.attend(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
-        audio_out = reduce_scatter_sequence(self.a_proj(out[0].flatten(1)), audio_counts, self.tp_group)
-        caption_out = None
+        video_h2s = heads_to_sequence_async(out[0], video_counts, self.tp_group)
+
+        a_out = self.attend(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
+        audio_rs = reduce_scatter_sequence_async(self.a_proj(a_out[0].flatten(1)), audio_counts, self.tp_group)
+
+        caption_rs = None
         if self.c_proj is not None and caption_kv is None:
-            out = self.attend(cq[None], ck[None], cv[None])
-            caption_out = reduce_scatter_sequence(self.c_proj(out[0].flatten(1)), caption_counts, self.tp_group)
+            c_out = self.attend(cq[None], ck[None], cv[None])
+            caption_rs = reduce_scatter_sequence_async(self.c_proj(c_out[0].flatten(1)), caption_counts, self.tp_group)
+
+        ref_out = self.x_proj(ref_h2s.wait().flatten(1)) if ref_h2s is not None else None
+        video_out = self.x_proj(video_h2s.wait().flatten(1))
+        audio_out = audio_rs.wait()
+        caption_out = caption_rs.wait() if caption_rs is not None else None
         return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
@@ -1065,20 +1113,46 @@ class MoEAttention(nn.Module):
     ):
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        qkv = self.x_qkv(gather_sequence(video, counts, self.tp_group))
-        q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
-        del qkv
-        normalized_k = self.k_layernorm(k)
-        q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
-        k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
-            qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
-            sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
-            del qkv
+            # Fuse video + source into a single AllGather and a single x_qkv GEMM.
+            paired_counts = tuple(2 * c for c in counts)
+            paired = gather_sequence(torch.cat((video, source), dim=0), paired_counts, self.tp_group)
+            paired_qkv = self.x_qkv(paired)
+            del paired
+            if min(counts) == max(counts):
+                ranks, local = len(counts), counts[0]
+                view = paired_qkv.view(ranks, 2, local, -1)
+                vqkv = view[:, 0].reshape(ranks * local, -1)
+                sqkv = view[:, 1].reshape(ranks * local, -1)
+            else:
+                v_parts, s_parts = [], []
+                offset = 0
+                for count in counts:
+                    v_parts.append(paired_qkv[offset : offset + count])
+                    s_parts.append(paired_qkv[offset + count : offset + 2 * count])
+                    offset += 2 * count
+                vqkv = torch.cat(v_parts, dim=0)
+                sqkv = torch.cat(s_parts, dim=0)
+            del paired_qkv
+            q, k, v = (x.contiguous() for x in vqkv.unflatten(-1, shape).unbind(-2))
+            del vqkv
+            sq, sk, sv = (x.contiguous() for x in sqkv.unflatten(-1, shape).unbind(-2))
+            del sqkv
+            normalized_k = self.k_layernorm(k)
+            q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
+            k = apply_rotary(normalized_k, pos.video, fused=True)
             sq = apply_rotary(self.q_layernorm(sq), pos.video, fused=True)
             sk = apply_rotary(self.k_layernorm(sk), pos.video, fused=True)
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
             sk = apply_rotary(sk, pos.source_segment, low_precision=True)
+        else:
+            qkv = self.x_qkv(gather_sequence(video, counts, self.tp_group))
+            q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
+            del qkv
+            normalized_k = self.k_layernorm(k)
+            q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
+            k = apply_rotary(normalized_k, pos.video, fused=True)
+
         if source is None:
             # The first evaluation wrote the source slots; only replace target K/V.
             kv = workspace["kv"]
@@ -1092,13 +1166,19 @@ class MoEAttention(nn.Module):
             kv = torch.cat(keys), torch.cat(values)
             if workspace is not None:
                 workspace["kv"] = kv
+
         out = self.attend(q[None], kv[0][None], kv[1][None])
         del kv
-        video_out = self.x_proj(heads_to_sequence(out[0], counts, self.tp_group).flatten(1))
-        source_out = None
         if source is not None and self.c_proj is not None:
-            out = self.attend(sq[None], sk[None], sv[None])
-            source_out = self.x_proj(heads_to_sequence(out[0], counts, self.tp_group).flatten(1))
+            # Overlap video All-to-All with source SDPA, and source All-to-All with video x_proj.
+            video_h2s = heads_to_sequence_async(out[0], counts, self.tp_group)
+            sout = self.attend(sq[None], sk[None], sv[None])
+            source_h2s = heads_to_sequence_async(sout[0], counts, self.tp_group)
+            video_out = self.x_proj(video_h2s.wait().flatten(1))
+            source_out = self.x_proj(source_h2s.wait().flatten(1))
+        else:
+            video_out = self.x_proj(heads_to_sequence(out[0], counts, self.tp_group).flatten(1))
+            source_out = None
         return video_out, source_out, (k if cache_sink else normalized_k, v)
 
 
@@ -1202,18 +1282,39 @@ class MoEBlock(ViduS3BackboneBlock):
         )
         if rx is not None:
             refs = refs + self.norm(rx) * rg
-            counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
-            refs = refs + self.norm(self.x_mlp(self.norm(refs) * rms, counts)) * rmg
+            ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
+            refs = refs + self.norm(self.x_mlp(self.norm(refs) * rms, ref_counts)) * rmg
         video = video + self.norm(vx) * xg
-        counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        video = video + self.norm(self.x_mlp(self.norm(video) * xms, counts)) * xmg
         audio = audio + self.norm(ax) * ag
-        counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams, counts)) * amg
+        video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
+        audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
+
+        # Prefetch audio (and optional caption) AllGather while video MoE runs,
+        # and overlap video ReduceScatter with audio/caption MLP computation.
+        video_in = self.norm(video) * xms
+        audio_in = self.norm(audio) * ams
+        video_ag = gather_sequence_async(video_in, video_counts, self.tp_group)
+        audio_ag = gather_sequence_async(audio_in, audio_counts, self.tp_group)
+        caption_ag = None
+        caption_counts = None
         if not self.last and caption_kv is None:
             caption = caption + self.norm(cx) * cg
-            counts = sequence_counts(pos.caption_tokens, self.tp_group)
-            caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms, counts)) * cmg
+            caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
+            caption_in = self.norm(caption) * cms
+            caption_ag = gather_sequence_async(caption_in, caption_counts, self.tp_group)
+
+        video_rs = self.x_mlp(video_in, video_counts, gathered_handle=video_ag, async_rs=True)
+        audio_rs = self.a_mlp(audio_in, audio_counts, gathered_handle=audio_ag, async_rs=True)
+        caption_rs = (
+            self.c_mlp(caption_in, caption_counts, gathered_handle=caption_ag, async_rs=True)
+            if caption_ag is not None
+            else None
+        )
+
+        video = video + self.norm(video_rs.wait()) * xmg
+        audio = audio + self.norm(audio_rs.wait()) * amg
+        if caption_rs is not None:
+            caption = caption + self.norm(caption_rs.wait()) * cmg
         return video, audio, refs, caption, current
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
