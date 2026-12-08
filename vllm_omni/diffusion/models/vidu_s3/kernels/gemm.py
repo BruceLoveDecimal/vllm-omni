@@ -377,10 +377,21 @@ def _packed_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
     FP16_DOT: tl.constexpr = False,
 ):
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     lanes = tl.arange(0, BLOCK_K)
     acc_dtype: tl.constexpr = tl.float32 if FP16_DOT else tl.int32
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if FP16_DOT else 0, acc_dtype)
@@ -421,6 +432,18 @@ def _packed_matmul(
     )
 
 
+def _w4a8_tile_config(m: int, n: int, padded_k: int) -> tuple[int, int, int, int, int]:
+    """Select (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for W4A8 GEMM."""
+    block_k = 64 if padded_k == 128 else 128
+    if m >= 128 and n >= 128:
+        return 64, 128, block_k, 8, 3
+    if m >= 64:
+        return 64, 64, block_k, 4, 3
+    if m >= 32:
+        return 32, 64, block_k, 4, 3
+    return 16, 64, block_k, 4, 3
+
+
 def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
@@ -451,8 +474,14 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
+    padded_k = quantized.shape[1]
     is_musa = quantized.device.type == "musa"
-    _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+    if is_musa:
+        block_m, block_n, block_k, num_warps, num_stages = 16, 64, 64, 4, 1
+    else:
+        block_m, block_n, block_k, num_warps, num_stages = _w4a8_tile_config(m, n, padded_k)
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    _packed_matmul[grid](
         quantized,
         row_scale,
         weight,
@@ -461,13 +490,14 @@ def _packed_matmul_into(
         output,
         m,
         n,
-        quantized.shape[1],
-        16,
-        64,
-        64 if is_musa else 128,
+        padded_k,
+        block_m,
+        block_n,
+        block_k,
+        8,
         is_musa,
-        num_warps=4,
-        num_stages=1 if is_musa else 3,
+        num_warps=num_warps,
+        num_stages=num_stages,
         enable_fp_fusion=False,
     )
 
