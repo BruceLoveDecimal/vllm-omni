@@ -213,6 +213,19 @@ class W4A8Linear(nn.Module):
         out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
         return out if self.bias is None else out + self.bias
 
+    def quantize(self, x: Tensor) -> Tensor:
+        from .kernels.gemm import w4a8_quantize_pack
+
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
+        return w4a8_quantize_pack(x, self.inv_smooth)
+
+    def forward_packed(self, packed: Tensor, out_dtype: torch.dtype) -> Tensor:
+        from .kernels.gemm import w4a8_linear_packed
+
+        out = w4a8_linear_packed(packed, self.weight, self.group_scale, self.channel_scale, out_dtype)
+        return out if self.bias is None else out + self.bias
+
 
 class GroupedW4A8Linear(nn.Module):
     """Complete expert matrices with a leading expert axis in the final state dict."""

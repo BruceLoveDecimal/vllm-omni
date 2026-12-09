@@ -344,6 +344,18 @@ def heads_to_sequence_async(
     )
 
 
+def all_reduce_async(value: Tensor, group: dist.ProcessGroup | None) -> AsyncCollective:
+    """Launch an in-place ``dist.all_reduce`` asynchronously on ``comm_stream``."""
+    if group is None or value.numel() == 0:
+        return AsyncCollective(value)
+    buf = value.contiguous()
+    return _launch_on_comm_stream(
+        buf,
+        buf,
+        lambda: dist.all_reduce(buf, group=group),
+    )
+
+
 # ===========================================================================
 # Requests
 # ===========================================================================

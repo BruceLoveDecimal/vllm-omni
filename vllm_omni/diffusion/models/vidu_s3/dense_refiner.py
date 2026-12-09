@@ -295,110 +295,150 @@ class RefinerAttention(nn.Module):
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
     @staticmethod
-    def _merge_chunked_s2h(
-        r0: Tensor,
-        r1: Tensor,
-        counts: tuple[int, ...],
-        c0: tuple[int, ...],
-        c1: tuple[int, ...],
-    ) -> Tensor:
-        size = len(counts)
-        tail = r0.shape[1:]
-        if min(counts) == max(counts):
-            w, w0, w1 = counts[0], c0[0], c1[0]
-            full = r0.new_empty((size, w, *tail))
-            full[:, :w0].copy_(r0.view(size, w0, *tail))
-            full[:, w0:].copy_(r1.view(size, w1, *tail))
-            return full.flatten(0, 1)
-        full = r0.new_empty((sum(counts), *tail))
-        o = o0 = o1 = 0
-        for a, b in zip(c0, c1, strict=True):
-            full[o : o + a].copy_(r0[o0 : o0 + a])
-            full[o + a : o + a + b].copy_(r1[o1 : o1 + b])
-            o += a + b
-            o0 += a
-            o1 += b
-        return full
+    def _split_head_weights(tensor: Tensor, cp_size: int, half_h: int) -> tuple[Tensor, Tensor]:
+        """Split [cp_size * 2 * half_h * row_unit, ...] into Group A / Group B contiguous halves."""
+        row_unit = tensor.shape[0] // (cp_size * 2 * half_h)
+        tail = tensor.shape[1:]
+        view = tensor.view(cp_size, 2, half_h * row_unit, *tail)
+        a = view[:, 0].reshape(cp_size * half_h * row_unit, *tail).contiguous()
+        b = view[:, 1].reshape(cp_size * half_h * row_unit, *tail).contiguous()
+        return a, b
 
     @staticmethod
-    def _split_for_h2s(
-        x: Tensor,
-        counts: tuple[int, ...],
-        c0: tuple[int, ...],
-        c1: tuple[int, ...],
-    ) -> tuple[Tensor, Tensor]:
-        size = len(counts)
-        tail = x.shape[1:]
-        if min(counts) == max(counts):
-            w, w0 = counts[0], c0[0]
-            view = x.view(size, w, *tail)
-            return view[:, :w0].reshape(size * w0, *tail), view[:, w0:].reshape(size * (w - w0), *tail)
-        p0, p1 = [], []
-        o = 0
-        for a, b in zip(c0, c1, strict=True):
-            p0.append(x[o : o + a])
-            p1.append(x[o + a : o + a + b])
-            o += a + b
-        return torch.cat(p0, dim=0), torch.cat(p1, dim=0)
+    def _merge_head_halves(local_a: Tensor, local_b: Tensor, cp_size: int) -> Tensor:
+        """Interleave Group A / Group B head outputs back into canonical [local_tokens, heads, B, head_dim]."""
+        local_tokens = local_a.shape[0]
+        half_h = local_a.shape[1] // cp_size
+        tail = local_a.shape[2:]
+        a = local_a.view(local_tokens, cp_size, half_h, *tail)
+        b = local_b.view(local_tokens, cp_size, half_h, *tail)
+        return torch.cat((a, b), dim=2).flatten(1, 2)
 
-    def _project_output_overlapped(
+    def _get_head_split_qkv(self, cp_size: int, half_h: int):
+        cache = getattr(self, "_head_split_qkv_cache", None)
+        if cache is not None and cache[0] == (cp_size, half_h) and cache[1] is self.x_qkv.weight:
+            return cache[2]
+        w_a, w_b = self._split_head_weights(self.x_qkv.weight, cp_size, half_h)
+        if isinstance(self.x_qkv, Int8Linear):
+            s_a, s_b = self._split_head_weights(self.x_qkv.weight_scale, cp_size, half_h)
+            entry = (w_a, s_a, w_b, s_b)
+        else:
+            entry = (w_a, None, w_b, None)
+        self._head_split_qkv_cache = ((cp_size, half_h), self.x_qkv.weight, entry)
+        return entry
+
+    def _forward_head_split(
         self,
-        x_out: Tensor,
-        counts: tuple[int, ...],
-        audio_out: Tensor | None = None,
-        audio_counts: tuple[int, ...] | None = None,
+        video: Tensor,
+        audio: Tensor | None,
+        video_counts: tuple[int, ...],
+        video_rope,
+        audio_rope,
+        cp_size: int,
     ) -> tuple[Tensor, Tensor | None]:
-        c0 = tuple(c // 2 for c in counts)
-        c1 = tuple(c - a for c, a in zip(counts, c0, strict=True))
-        x0, x1 = self._split_for_h2s(x_out, counts, c0, c1)
-        h0 = heads_to_sequence_async(x0, c0, self.cp_group)
-        h1 = heads_to_sequence_async(x1, c1, self.cp_group)
-        ha = (
-            heads_to_sequence_async(audio_out, audio_counts, self.cp_group)
-            if audio_out is not None and audio_counts is not None
-            else None
-        )
-        local0 = h0.wait()
-        proj0 = self.x_proj(local0.permute(2, 0, 1, 3).flatten(2))
-        local1 = h1.wait()
-        proj1 = self.x_proj(local1.permute(2, 0, 1, 3).flatten(2))
-        video_proj = torch.cat((proj0, proj1), dim=1)
-        audio_proj = None
-        if ha is not None:
-            local_a = ha.wait()
-            audio_proj = self.a_proj(local_a.permute(2, 0, 1, 3).flatten(2))
+        """2-chunk head-split USP pipeline: zero weight re-reads and overlaps All-to-All with SDPA."""
+        local_heads = self.heads // cp_size
+        half_h = local_heads // 2
+        half_total_heads = cp_size * half_h
+        w_a, s_a, w_b, s_b = self._get_head_split_qkv(cp_size, half_h)
+
+        # Quantize video once and run Group A QKV (0.5x weights), then overlap
+        # Group A All-to-All with Group B QKV (0.5x weights) + audio QKV.
+        if isinstance(self.x_qkv, Int8Linear):
+            from .kernels.gemm import int8_linear_prequantized, int8_quantize
+
+            group_size = video.shape[-1] // self.x_qkv.weight_scale.shape[1]
+            q_act, q_scales = int8_quantize(video, group_size)
+            raw_a = int8_linear_prequantized(q_act, q_scales, w_a, s_a, video.shape[:-1], video.dtype)
+        else:
+            raw_a = F.linear(video, w_a)
+        qkv_a_local = raw_a.unflatten(-1, (half_total_heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
+        h_in_a = sequence_to_heads_async(qkv_a_local, video_counts, self.cp_group)
+
+        if isinstance(self.x_qkv, Int8Linear):
+            raw_b = int8_linear_prequantized(q_act, q_scales, w_b, s_b, video.shape[:-1], video.dtype)
+        else:
+            raw_b = F.linear(video, w_b)
+        qkv_b_local = raw_b.unflatten(-1, (half_total_heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
+
+        audio_counts = None
+        h_in_audio = None
+        if audio is not None:
+            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
+            aqkv_local = self._project_qkv_local(audio, self.a_qkv)
+            # Queue tiny audio All-to-All before Group B so Group A SDPA can consume it immediately.
+            h_in_audio = sequence_to_heads_async(aqkv_local, audio_counts, self.cp_group)
+        h_in_b = sequence_to_heads_async(qkv_b_local, video_counts, self.cp_group)
+
+        # Group A: QK-Norm + RoPE + SDPA runs while comm_stream transfers Group B QKV (h_in_b).
+        qa, ka, va = h_in_a.wait().permute(2, 1, 0, 3, 4).unbind(-2)
+        qa = apply_rotary(self.q_layernorm(qa.float()), video_rope, output_dtype=qa.dtype)
+        ka = apply_rotary(self.k_layernorm(ka.float()), video_rope, output_dtype=ka.dtype)
+
+        aq = ak = av = None
+        if h_in_audio is not None:
+            aq, ak, av = h_in_audio.wait().permute(2, 1, 0, 3, 4).unbind(-2)
+            aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
+            ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
+            qa = torch.cat((qa, aq[:, :half_h]), dim=2)
+            ka = torch.cat((ka, ak[:, :half_h]), dim=2)
+            va = torch.cat((va, av[:, :half_h]), dim=2)
+
+        out_a = F.scaled_dot_product_attention(qa, ka, va).permute(2, 1, 0, 3)
+        del qa, ka, va
+        if audio is None:
+            h_out_a = heads_to_sequence_async(out_a, video_counts, self.cp_group)
+            h_out_audio_a = None
+        else:
+            x_out_a, a_out_a = out_a.split((sum(video_counts), sum(audio_counts)))
+            h_out_a = heads_to_sequence_async(x_out_a, video_counts, self.cp_group)
+            h_out_audio_a = heads_to_sequence_async(a_out_a, audio_counts, self.cp_group)
+        del out_a
+
+        # Group B: QK-Norm + RoPE + SDPA runs while comm_stream transfers Group A output (h_out_a).
+        qb, kb, vb = h_in_b.wait().permute(2, 1, 0, 3, 4).unbind(-2)
+        qb = apply_rotary(self.q_layernorm(qb.float()), video_rope, output_dtype=qb.dtype)
+        kb = apply_rotary(self.k_layernorm(kb.float()), video_rope, output_dtype=kb.dtype)
+        if aq is not None:
+            qb = torch.cat((qb, aq[:, half_h:]), dim=2)
+            kb = torch.cat((kb, ak[:, half_h:]), dim=2)
+            vb = torch.cat((vb, av[:, half_h:]), dim=2)
+            del aq, ak, av
+
+        out_b = F.scaled_dot_product_attention(qb, kb, vb).permute(2, 1, 0, 3)
+        del qb, kb, vb
+        if audio is None:
+            h_out_b = heads_to_sequence_async(out_b, video_counts, self.cp_group)
+            h_out_audio_b = None
+        else:
+            x_out_b, a_out_b = out_b.split((sum(video_counts), sum(audio_counts)))
+            h_out_b = heads_to_sequence_async(x_out_b, video_counts, self.cp_group)
+            h_out_audio_b = heads_to_sequence_async(a_out_b, audio_counts, self.cp_group)
+        del out_b
+
+        local_video = self._merge_head_halves(h_out_a.wait(), h_out_b.wait(), cp_size)
+        video_proj = self.x_proj(local_video.permute(2, 0, 1, 3).flatten(2))
+        if h_out_audio_a is None:
+            return video_proj, None
+        local_audio = self._merge_head_halves(h_out_audio_a.wait(), h_out_audio_b.wait(), cp_size)
+        audio_proj = self.a_proj(local_audio.permute(2, 0, 1, 3).flatten(2))
         return video_proj, audio_proj
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        use_overlap = self.cp_group is not None and min(video_counts) >= 2 and video.is_cuda
+        cp_size = len(video_counts)
+        local_heads = self.heads // cp_size
+        if self.cp_group is not None and cp_size > 1 and local_heads >= 2 and local_heads % 2 == 0 and video.is_cuda:
+            return self._forward_head_split(video, audio, video_counts, video_rope, audio_rope, cp_size)
 
-        if use_overlap:
-            c0 = tuple(c // 2 for c in video_counts)
-            c1 = tuple(c - a for c, a in zip(video_counts, c0, strict=True))
-            local0 = c0[dist.get_rank(self.cp_group)]
-            qkv0 = self._project_qkv_local(video[:, :local0], self.x_qkv)
-            h0 = sequence_to_heads_async(qkv0, c0, self.cp_group)
-            qkv1 = self._project_qkv_local(video[:, local0:], self.x_qkv)
-            h1 = sequence_to_heads_async(qkv1, c1, self.cp_group)
-            ha = None
-            audio_counts = None
-            if audio is not None:
-                audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-                aqkv_local = self._project_qkv_local(audio, self.a_qkv)
-                ha = sequence_to_heads_async(aqkv_local, audio_counts, self.cp_group)
-            qkv = self._merge_chunked_s2h(h0.wait(), h1.wait(), video_counts, c0, c1)
-        else:
-            qkv = self.project_qkv(video, self.x_qkv, video_counts)
-            ha = None
-            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group) if audio is not None else None
-
+        qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
         q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
         k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
         if audio is not None:
-            aqkv = ha.wait() if ha is not None else self.project_qkv(audio, self.a_qkv, audio_counts)
+            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
+            aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
             aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
             aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
             ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
@@ -412,12 +452,8 @@ class RefinerAttention(nn.Module):
         # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
         out = F.scaled_dot_product_attention(q, k, v).permute(2, 1, 0, 3)
         if audio is None:
-            if use_overlap:
-                return self._project_output_overlapped(out, video_counts)
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
-        if use_overlap:
-            return self._project_output_overlapped(x_out, video_counts, a_out, audio_counts)
         return self.project_output(x_out, self.x_proj, video_counts), self.project_output(
             a_out, self.a_proj, audio_counts
         )

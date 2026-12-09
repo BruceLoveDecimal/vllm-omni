@@ -169,6 +169,31 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     return output.reshape(*x.shape[:-1], n)
 
 
+def int8_quantize(x: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+    """Quantize activations once for reuse across head-split INT8 projections."""
+    flat = x.reshape(-1, x.shape[-1]).contiguous()
+    with current_omni_platform.device(x.device):
+        return _quantize_rows(flat, group_size)
+
+
+def int8_linear_prequantized(
+    quantized: Tensor,
+    scales: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    leading_shape: tuple[int, ...],
+    out_dtype: torch.dtype,
+) -> Tensor:
+    """Apply INT8 matmul using pre-quantized activations from ``int8_quantize``."""
+    m = quantized.shape[0]
+    n = weight.shape[0]
+    output = torch.empty((m, n), device=quantized.device, dtype=out_dtype)
+    if m:
+        with current_omni_platform.device(quantized.device):
+            _int8_matmul(quantized, scales, weight, weight_scale, output)
+    return output.reshape(*leading_shape, n)
+
+
 @triton.jit
 def _w4a8_quantize_rows_kernel(
     X,
@@ -359,3 +384,47 @@ def w4a8_linear(
             quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+def w4a8_quantize_pack(x: Tensor, inv_smooth: Tensor) -> Tensor:
+    """Quantize activations rowwise into a packed uint8 buffer [..., padded_k + 4] for AllGather."""
+    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("W4A8 requires CUDA FP16, BF16 or FP32 activations")
+    k = x.shape[-1]
+    padded_k = inv_smooth.shape[0]
+    if padded_k != triton.cdiv(k, 128) * 128 or inv_smooth.device != x.device or inv_smooth.dtype != torch.float32:
+        raise ValueError("W4A8 inv_smooth shape/dtype/device must match input")
+    flat = x.reshape(-1, k).contiguous()
+    m = flat.shape[0]
+    if m == 0:
+        return torch.empty((*x.shape[:-1], padded_k + 4), device=x.device, dtype=torch.uint8)
+    with current_omni_platform.device(x.device):
+        quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+    scale_bytes = row_scale.view(torch.uint8).reshape(m, 4)
+    packed = torch.cat((quantized.view(torch.uint8), scale_bytes), dim=-1)
+    return packed.reshape(*x.shape[:-1], padded_k + 4)
+
+
+def w4a8_linear_packed(
+    packed: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    out_dtype: torch.dtype,
+) -> Tensor:
+    """Run W4A8 matmul directly on rows pre-quantized by ``w4a8_quantize_pack``."""
+    if not packed.is_cuda or packed.dtype != torch.uint8:
+        raise ValueError("Packed W4A8 activations must be a CUDA uint8 tensor")
+    n, half_k = weight.shape
+    padded_k = half_k * 2
+    if packed.shape[-1] != padded_k + 4:
+        raise ValueError(f"Expected packed width {padded_k + 4}, got {packed.shape[-1]}")
+    flat = packed.reshape(-1, padded_k + 4)
+    m = flat.shape[0]
+    output = torch.empty((m, n), device=packed.device, dtype=out_dtype)
+    if m:
+        quantized = flat[:, :padded_k].contiguous().view(torch.int8)
+        row_scale = flat[:, padded_k:].contiguous().view(torch.float32).squeeze(-1)
+        with current_omni_platform.device(packed.device):
+            _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
+    return output.reshape(*packed.shape[:-1], n)
