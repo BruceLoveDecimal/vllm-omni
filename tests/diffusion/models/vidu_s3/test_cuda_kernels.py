@@ -246,7 +246,7 @@ def _fill_pro_attention(module: torch.nn.Module, generator: torch.Generator) -> 
 
 @torch.inference_mode()
 def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
-    """Reusing a chunk's K/V buffers gives the old concatenation and the same output every evaluation."""
+    """Reused K/V buffers and the cached audio stream give the old concatenation and the same output."""
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import AvatarPositions, MoEAttention
 
@@ -262,6 +262,7 @@ def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
         return torch.randn(shape, generator=generator).to(device, dtype)
 
     past_frames, past_audio, audio_len, caption_len = 2 * frames, 50, 25, 9
+    # History entries hold normalized keys.
     history = [
         (tokens(n, heads, head_dim), tokens(n, heads, head_dim), tokens(a, heads, head_dim), tokens(a, heads, head_dim))
         for n, a in ((frames * height * width, 25), (frames * height * width, 25))
@@ -278,38 +279,59 @@ def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
     )
     identity = attention.r_embed.weight[0]
     hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
-    history_keys = apply_rotary(attention.k_layernorm(hk), pos.history_video) + identity
-    history_audio_keys = apply_rotary(attention.a_k_layernorm(hak), pos.history_audio)
+    history_keys = apply_rotary(hk, pos.history_video) + identity
+    history_audio_keys = apply_rotary(hak, pos.history_audio)
 
+    # Within a chunk the audio and caption inputs stay fixed; only the video changes.
+    audio, caption = tokens(audio_len, hidden), tokens(caption_len, hidden)
     workspace = {}
-    for _ in range(3):
-        video, audio, caption = (
-            tokens(frames * height * width, hidden),
-            tokens(audio_len, hidden),
-            tokens(caption_len, hidden),
-        )
+    for evaluation in range(3):
+        video = tokens(frames * height * width, hidden)
         captions_fresh, captions_reused = [], []
         fresh = attention.avatar(video, audio, None, caption, pos, history, caption_pending=captions_fresh)
         reused = attention.avatar(
-            video, audio, None, caption, pos, history, caption_pending=captions_reused, workspace=workspace
+            video,
+            audio if evaluation == 0 else None,
+            None,
+            caption,
+            pos,
+            history,
+            caption_pending=captions_reused,
+            workspace=workspace,
         )
-        for one, other in zip(fresh, reused, strict=True):
-            if isinstance(one, tuple):
-                assert all(torch.equal(a, b) for a, b in zip(one, other, strict=True))
-            elif one is not None:
-                assert torch.equal(one, other)
+        assert torch.equal(fresh[0], reused[0])
+        assert torch.equal(fresh[3], reused[3])
+        assert all(torch.equal(a, b) for a, b in zip(fresh[4], reused[4], strict=True))
+        if evaluation == 0:
+            assert torch.equal(fresh[1], reused[1])
+        else:
+            assert reused[1] is None
         assert fresh[0].float().abs().mean().item() > 0
 
-        raw_k, v, raw_ak, av = reused[4]
+        k, v, ak, av = reused[4]
         ck, cv = captions_reused[0]
-        k = apply_rotary(attention.k_layernorm(raw_k), pos.video) + identity
-        ak = apply_rotary(attention.a_k_layernorm(raw_ak), pos.audio)
+        rotated_k = apply_rotary(k, pos.video) + identity
+        rotated_ak = apply_rotary(ak, pos.audio)
         video_key, video_value = workspace["video_kv"]
         audio_key, audio_value = workspace["audio_kv"]
-        assert torch.equal(video_key, torch.cat((history_keys, history_audio_keys, k, ak, ck)))
+        assert torch.equal(video_key, torch.cat((history_keys, history_audio_keys, rotated_k, rotated_ak, ck)))
         assert torch.equal(video_value, torch.cat((hv, hav, v, av, cv)))
-        assert torch.equal(audio_key, torch.cat((history_audio_keys, ak, ck)))
+        assert torch.equal(audio_key, torch.cat((history_audio_keys, rotated_ak, ck)))
         assert torch.equal(audio_value, torch.cat((hav, av, cv)))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(("rows", "chunks"), [(3096, 4), (75, 6)])
+def test_rms_norm_of_concatenated_chunks_matches_each_chunk(rows, chunks):
+    """Committing normalized keys gives the bits of normalizing the concatenated history."""
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+
+    generator = torch.Generator().manual_seed(0)
+    norm = RMSNorm(128, dtype=torch.bfloat16)
+    norm.weight.data.copy_(torch.randn(128, generator=generator))
+    norm.to("cuda")
+    parts = [torch.randn((rows, 8, 128), generator=generator).to("cuda", torch.bfloat16) for _ in range(chunks)]
+    assert torch.equal(norm(torch.cat(parts)), torch.cat([norm(part) for part in parts]))
 
 
 @torch.inference_mode()

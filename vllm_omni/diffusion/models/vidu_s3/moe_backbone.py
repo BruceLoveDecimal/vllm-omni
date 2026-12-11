@@ -269,8 +269,8 @@ class ViduS3MoEBackbone(nn.Module):
             else None
         )
         # Every evaluation of this chunk sees the same history until the last
-        # one commits, so its rotated K/V prefix is prepared once per layer.
-        avatar_workspaces = tuple({} for _ in self.vidu_blocks) if avatar else None
+        # one commits, so its RoPE tables and rotated K/V prefix are prepared once.
+        avatar_window = AvatarWindow({}, tuple({} for _ in self.vidu_blocks)) if avatar else None
         if head is not None:
             self.forward_with_context(
                 head,
@@ -282,7 +282,7 @@ class ViduS3MoEBackbone(nn.Module):
                 commit=True,
                 caption_cache=caption_cache,
                 paged=paged,
-                avatar_workspaces=avatar_workspaces,
+                avatar_window=avatar_window,
             )
             video = head
         else:
@@ -303,7 +303,7 @@ class ViduS3MoEBackbone(nn.Module):
                     tuple({} for _ in history),
                 )
             for evaluation, (t, next_t) in enumerate(zip(self.timesteps[:0:-1], self.timesteps[-2::-1])):
-                if window is None and avatar_workspaces is None and caption_cache is None and paged is None:
+                if window is None and avatar_window is None and caption_cache is None and paged is None:
                     velocity = self(
                         video,
                         prompt,
@@ -327,7 +327,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption_cache=caption_cache,
                         reference_cache=reference_cache,
                         paged=paged,
-                        avatar_workspaces=avatar_workspaces,
+                        avatar_window=avatar_window,
                     )
                 video = video + (next_t - t) * velocity
             if clean_sink:
@@ -342,7 +342,7 @@ class ViduS3MoEBackbone(nn.Module):
                     caption_cache=caption_cache,
                     reference_cache=reference_cache,
                     paged=paged,
-                    avatar_workspaces=avatar_workspaces,
+                    avatar_window=avatar_window,
                 )
         result = video.contiguous()
         self.prompt = prompt
@@ -392,7 +392,7 @@ class ViduS3MoEBackbone(nn.Module):
         caption_cache: list[AvatarCaptionKV] | None = None,
         reference_cache: list[AvatarReferenceKV] | None = None,
         paged: ViduS3PagedHistory | None = None,
-        avatar_workspaces: tuple[AvatarAttentionWorkspace, ...] | None = None,
+        avatar_window: AvatarWindow | None = None,
     ) -> Tensor:
         time_key = torch.as_tensor(timestep, dtype=torch.float32, device="cpu").item()
         try:
@@ -413,7 +413,7 @@ class ViduS3MoEBackbone(nn.Module):
             reference_kv=reference_cache or None,
             reference_pending=reference_cache if not reference_cache else None,
             paged=paged,
-            avatar_workspaces=avatar_workspaces,
+            avatar_window=avatar_window,
         )
         if commit:
             if paged is not None:
@@ -447,7 +447,7 @@ class ViduS3MoEBackbone(nn.Module):
         reference_kv: list[AvatarReferenceKV] | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
         paged: ViduS3PagedHistory | None = None,
-        avatar_workspaces: tuple[AvatarAttentionWorkspace, ...] | None = None,
+        avatar_window: AvatarWindow | None = None,
     ):
         frames, height, width = video.shape[2:]
         head_dim = self.patch_embed[0].out_features // self.num_heads
@@ -473,37 +473,45 @@ class ViduS3MoEBackbone(nn.Module):
                 past_audio = sum(len(key) for _, _, key, _ in cached)
                 audio_length = audio.shape[-1]
                 audio = self.a_embed(split_sequence(audio[0].T.to(self.device, self.dtype), self.tp_group))
+                table_key = (frames, height, width, past_frames, past_audio, audio_length)
+                tables = None if avatar_window is None else avatar_window.rotary.get(table_key)
+                if tables is None:
+                    tables = (
+                        video_rotary(
+                            ((frames, height, width),),
+                            past_frames,
+                            head_dim,
+                            self.device,
+                            mode="exp",
+                        ),
+                        temporal_rotary(
+                            past_audio,
+                            audio_length,
+                            head_dim // 4,
+                            self.device,
+                            mode="exp",
+                            interpolation=self.rope_interpolate_factor,
+                        ),
+                        video_rotary(
+                            ((past_frames, height, width),),
+                            0,
+                            head_dim,
+                            self.device,
+                            mode="exp",
+                        ),
+                        temporal_rotary(
+                            0,
+                            past_audio,
+                            head_dim // 4,
+                            self.device,
+                            mode="exp",
+                            interpolation=self.rope_interpolate_factor,
+                        ),
+                    )
+                    if avatar_window is not None:
+                        avatar_window.rotary[table_key] = tables
                 pos = AvatarPositions(
-                    video_rotary(
-                        ((frames, height, width),),
-                        past_frames,
-                        head_dim,
-                        self.device,
-                        mode="exp",
-                    ),
-                    temporal_rotary(
-                        past_audio,
-                        audio_length,
-                        head_dim // 4,
-                        self.device,
-                        mode="exp",
-                        interpolation=self.rope_interpolate_factor,
-                    ),
-                    video_rotary(
-                        ((past_frames, height, width),),
-                        0,
-                        head_dim,
-                        self.device,
-                        mode="exp",
-                    ),
-                    temporal_rotary(
-                        0,
-                        past_audio,
-                        head_dim // 4,
-                        self.device,
-                        mode="exp",
-                        interpolation=self.rope_interpolate_factor,
-                    ),
+                    *tables,
                     video_rotary(
                         reference_grids,
                         0,
@@ -536,7 +544,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption_pending=caption_pending,
                         reference_kv=None if reference_kv is None else reference_kv[i],
                         reference_pending=reference_pending,
-                        workspace=None if avatar_workspaces is None else avatar_workspaces[i],
+                        workspace=None if avatar_window is None else avatar_window.layers[i],
                     )
                     if save_kv:
                         pending.append((*history, current) if paged is None else current)
@@ -726,15 +734,25 @@ class EditingAttentionWorkspace(TypedDict, total=False):
 
 
 class AvatarAttentionWorkspace(TypedDict, total=False):
-    """One layer's attention K/V for every evaluation of an Avatar chunk.
+    """One layer's attention state for every evaluation of an Avatar chunk.
 
-    The history prefix is normalized and rotated once per chunk; each
-    evaluation writes only its own rows after it.
+    The history prefix is rotated once per chunk and each evaluation writes
+    only its own rows after it. The audio stream does not depend on the video
+    or the step, so the first evaluation keeps its audio keys and values
+    (rotated, normalized, value) for the others.
     """
 
     layout: tuple[int, ...]
     video_kv: tuple[Tensor, Tensor]
     audio_kv: tuple[Tensor, Tensor]
+    audio: tuple[Tensor, Tensor, Tensor]
+
+
+class AvatarWindow(NamedTuple):
+    """What every evaluation of one Avatar chunk shares: RoPE tables and per-layer attention state."""
+
+    rotary: dict[tuple[int, ...], tuple[RotaryPhases, ...]]
+    layers: tuple[AvatarAttentionWorkspace, ...]
 
 
 def history_parts(history: EditingHistory, pos: EditingPositions) -> tuple[list[Tensor], list[Tensor]]:
@@ -1021,7 +1039,15 @@ class MoEAttention(nn.Module):
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
         workspace: AvatarAttentionWorkspace | None = None,
+        audio_output: bool = True,
     ):
+        """One Avatar evaluation of this layer's attention.
+
+        ``audio`` is None when ``workspace`` already holds the chunk's audio
+        keys and values; then, or when ``audio_output`` is False, no audio
+        output is computed. History keys arrive normalized, and the returned
+        history entry keeps the normalized keys.
+        """
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
@@ -1037,7 +1063,9 @@ class MoEAttention(nn.Module):
         # column shards. All transfers queue on comm_stream, and the history
         # KV assembly below runs while they are in flight.
         video_s2h = sequence_to_heads_async(self.full_qkv(video), video_counts, self.tp_group)
-        audio_ag = gather_sequence_async(audio, audio_counts, self.tp_group)
+        audio_ag = None
+        if audio is not None:
+            audio_ag = gather_sequence_async(audio, audio_counts, self.tp_group)
         caption_ag = (
             gather_sequence_async(caption, caption_counts, self.tp_group) if caption_counts is not None else None
         )
@@ -1070,20 +1098,28 @@ class MoEAttention(nn.Module):
         video_start = reference_start + reference_len
         audio_start = video_start + video_len
         caption_start = audio_start + audio_len
+        caption_end = caption_start + caption_len
+        audio_rows = slice(history_audio_len, history_audio_len + audio_len)
 
         q, raw_k, v = (x.contiguous() for x in video_s2h.wait().unbind(-2))
         q = apply_rotary(self.q_layernorm(q), pos.video, add_bias=identity)
-        apply_rotary(self.k_layernorm(raw_k), pos.video, add_bias=identity, out=video_key[video_start:audio_start])
+        k = self.k_layernorm(raw_k)
+        apply_rotary(k, pos.video, add_bias=identity, out=video_key[video_start:audio_start])
         video_value[video_start:audio_start].copy_(v)
 
-        audio = audio_ag.wait()
-        aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
-        aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
-        ak = apply_rotary(
-            self.a_k_layernorm(raw_ak), pos.audio, out=audio_key[history_audio_len : history_audio_len + audio_len]
-        )
-        audio_value[history_audio_len : history_audio_len + audio_len].copy_(av)
-        video_key[audio_start:caption_start].copy_(ak)
+        aq = None
+        if audio_ag is None:
+            rotated_ak, ak, av = workspace["audio"]
+        else:
+            audio = audio_ag.wait()
+            aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
+            aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
+            ak = self.a_k_layernorm(raw_ak)
+            rotated_ak = apply_rotary(ak, pos.audio)
+            workspace["audio"] = (rotated_ak, ak, av)
+        audio_key[audio_rows].copy_(rotated_ak)
+        audio_value[audio_rows].copy_(av)
+        video_key[audio_start:caption_start].copy_(rotated_ak)
         video_value[audio_start:caption_start].copy_(av)
 
         if caption_ag is not None:
@@ -1094,12 +1130,10 @@ class MoEAttention(nn.Module):
                 caption_pending.append((ck, cv))
         else:
             ck, cv = caption_kv
-
-        caption_end = caption_start + caption_len
         video_key[caption_start:caption_end].copy_(ck)
         video_value[caption_start:caption_end].copy_(cv)
-        audio_key[history_audio_len + audio_len :].copy_(ck)
-        audio_value[history_audio_len + audio_len :].copy_(cv)
+        audio_key[audio_rows.stop :].copy_(ck)
+        audio_value[audio_rows.stop :].copy_(cv)
 
         ref_h2s = None
         if reference_kv is not None:
@@ -1125,8 +1159,10 @@ class MoEAttention(nn.Module):
         out = self.attend(q[None], video_key[None], video_value[None])
         video_h2s = heads_to_sequence_async(out[0], video_counts, self.tp_group)
 
-        a_out = self.attend(aq[None], audio_key[None], audio_value[None])
-        audio_rs = reduce_scatter_sequence_async(self.a_proj(a_out[0].flatten(1)), audio_counts, self.tp_group)
+        audio_rs = None
+        if aq is not None and audio_output:
+            a_out = self.attend(aq[None], audio_key[None], audio_value[None])
+            audio_rs = reduce_scatter_sequence_async(self.a_proj(a_out[0].flatten(1)), audio_counts, self.tp_group)
 
         caption_rs = None
         if self.c_proj is not None and caption_kv is None:
@@ -1135,9 +1171,9 @@ class MoEAttention(nn.Module):
 
         ref_out = self.x_proj(ref_h2s.wait().flatten(1)) if ref_h2s is not None else None
         video_out = self.x_proj(video_h2s.wait().flatten(1))
-        audio_out = audio_rs.wait()
+        audio_out = audio_rs.wait() if audio_rs is not None else None
         caption_out = caption_rs.wait() if caption_rs is not None else None
-        return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
+        return video_out, audio_out, ref_out, caption_out, (k, v, ak, av)
 
     def prepare_avatar_workspace(
         self,
@@ -1147,7 +1183,7 @@ class MoEAttention(nn.Module):
         pos: AvatarPositions,
         identity: Tensor,
     ) -> None:
-        """Allocate the chunk's K/V buffers and write the normalized, rotated history once."""
+        """Allocate the chunk's K/V buffers and write the rotated history once."""
         history_len, history_audio_len, reference_len, video_len, audio_len, caption_len = layout
         video_total = history_len + history_audio_len + reference_len + video_len + audio_len + caption_len
         audio_total = history_audio_len + audio_len + caption_len
@@ -1157,9 +1193,9 @@ class MoEAttention(nn.Module):
         if history:
             hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
             history_end = history_len + history_audio_len
-            apply_rotary(self.k_layernorm(hk), pos.history_video, add_bias=identity, out=video_kv[0][:history_len])
+            apply_rotary(hk, pos.history_video, add_bias=identity, out=video_kv[0][:history_len])
             video_kv[1][:history_len].copy_(hv)
-            apply_rotary(self.a_k_layernorm(hak), pos.history_audio, out=audio_kv[0][:history_audio_len])
+            apply_rotary(hak, pos.history_audio, out=audio_kv[0][:history_audio_len])
             audio_kv[1][:history_audio_len].copy_(hav)
             video_kv[0][history_len:history_end].copy_(audio_kv[0][:history_audio_len])
             video_kv[1][history_len:history_end].copy_(hav)
@@ -1378,9 +1414,13 @@ class MoEBlock(ViduS3BackboneBlock):
         if pos.references is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             ref_input = self.norm(refs) * rs
+        # An earlier evaluation of this chunk already ran the audio stream,
+        # which does not depend on the video or the step. The last block's
+        # audio output feeds nothing.
+        audio_cached = workspace is not None and "audio" in workspace
         vx, ax, rx, cx, current = self.self_attention.avatar(
             self.norm(video) * xs,
-            self.norm(audio) * audio_attn_scale,
+            None if audio_cached else self.norm(audio) * audio_attn_scale,
             ref_input,
             self.norm(caption) * cs if caption_kv is None else None,
             pos,
@@ -1390,22 +1430,25 @@ class MoEBlock(ViduS3BackboneBlock):
             reference_kv=reference_kv,
             reference_pending=reference_pending,
             workspace=workspace,
+            audio_output=not self.last,
         )
         if rx is not None:
             refs = refs + self.norm(rx) * rg
             ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
             refs = refs + self.norm(self.x_mlp(self.norm(refs) * rms, ref_counts)) * rmg
         video = video + self.norm(vx) * xg
-        audio = audio + self.norm(ax) * ag
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
 
         # Prefetch audio (and optional caption) AllGather while video MoE runs,
         # and overlap video ReduceScatter with audio/caption MLP computation.
         video_in = self.norm(video) * xms
-        audio_in = self.norm(audio) * ams
         video_ag = gather_sequence_async(video_in, video_counts, self.tp_group)
-        audio_ag = gather_sequence_async(audio_in, audio_counts, self.tp_group)
+        audio_ag = None
+        if ax is not None:
+            audio = audio + self.norm(ax) * ag
+            audio_in = self.norm(audio) * ams
+            audio_ag = gather_sequence_async(audio_in, audio_counts, self.tp_group)
         caption_ag = None
         caption_counts = None
         if not self.last and caption_kv is None:
@@ -1415,7 +1458,9 @@ class MoEBlock(ViduS3BackboneBlock):
             caption_ag = gather_sequence_async(caption_in, caption_counts, self.tp_group)
 
         video_rs = self.x_mlp(video_in, video_counts, gathered_handle=video_ag, async_rs=True)
-        audio_rs = self.a_mlp(audio_in, audio_counts, gathered_handle=audio_ag, async_rs=True)
+        audio_rs = None
+        if audio_ag is not None:
+            audio_rs = self.a_mlp(audio_in, audio_counts, gathered_handle=audio_ag, async_rs=True)
         caption_rs = (
             self.c_mlp(caption_in, caption_counts, gathered_handle=caption_ag, async_rs=True)
             if caption_ag is not None
@@ -1423,7 +1468,8 @@ class MoEBlock(ViduS3BackboneBlock):
         )
 
         video = video + self.norm(video_rs.wait()) * xmg
-        audio = audio + self.norm(audio_rs.wait()) * amg
+        if audio_rs is not None:
+            audio = audio + self.norm(audio_rs.wait()) * amg
         if caption_rs is not None:
             caption = caption + self.norm(caption_rs.wait()) * cmg
         return video, audio, refs, caption, current
