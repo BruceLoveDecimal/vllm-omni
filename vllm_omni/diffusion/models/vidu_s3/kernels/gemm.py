@@ -371,7 +371,8 @@ def _packed_matmul(
     GROUP_SCALE,
     CHANNEL_SCALE,
     OUTPUT,
-    M: tl.constexpr,
+    M,
+    ROW_BUCKET,  # autotune key only: power-of-two bucket of M
     N: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -432,16 +433,59 @@ def _packed_matmul(
     )
 
 
-def _w4a8_tile_config(m: int, n: int, padded_k: int) -> tuple[int, int, int, int, int]:
-    """Select (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for W4A8 GEMM."""
-    block_k = 64 if padded_k == 128 else 128
-    if m >= 128 and n >= 128:
-        return 64, 128, block_k, 8, 3
-    if m >= 64:
-        return 64, 64, block_k, 4, 3
-    if m >= 32:
-        return 32, 64, block_k, 4, 3
-    return 16, 64, block_k, 4, 3
+def _prune_w4a8_tiles(configs, named_args, **kwargs):
+    """Drop tiles that cannot help or cannot compile for this product.
+
+    A row tile wider than the row bucket only adds masked rows. ``BLOCK_K ==
+    PADDED_K == 128`` hits a Triton compiler bug (see ``moe_gemm``), so a
+    single-step K loop is never offered.
+    """
+    rows = named_args["ROW_BUCKET"]
+    padded_k = named_args["PADDED_K"]
+    kept = []
+    for config in configs:
+        block_m = config.kwargs["BLOCK_M"]
+        block_k = config.kwargs["BLOCK_K"]
+        if block_m > max(16, rows) or block_k > padded_k:
+            continue
+        if block_k == padded_k == 128:
+            continue
+        kept.append(config)
+    return kept
+
+
+# Candidate (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages). The first four are the
+# previous hand-written choices, so tuning never picks a slower tile than
+# before; the rest add larger tiles for GPUs with more shared memory.
+W4A8_TILES = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_SIZE_M": 8}, num_warps=w, num_stages=st)
+    for bm, bn, bk, w, st in (
+        (64, 128, 128, 8, 3),
+        (64, 64, 128, 4, 3),
+        (32, 64, 128, 4, 3),
+        (16, 64, 128, 4, 3),
+        (64, 128, 64, 8, 3),
+        (64, 64, 64, 4, 3),
+        (32, 64, 64, 4, 3),
+        (16, 64, 64, 4, 3),
+        (128, 128, 128, 8, 3),
+        (128, 128, 64, 8, 4),
+        (128, 64, 128, 4, 3),
+        (128, 256, 64, 8, 3),
+        (64, 256, 128, 8, 3),
+        (64, 128, 128, 4, 4),
+        (32, 128, 128, 4, 3),
+        (16, 128, 128, 4, 4),
+    )
+]
+
+# The INT32 dot is exact and the FP32 epilogue is per element, so every
+# candidate returns the same bits: the tile only changes speed.
+_packed_matmul_tuned = triton.autotune(
+    configs=W4A8_TILES,
+    key=["ROW_BUCKET", "N", "PADDED_K"],
+    prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
+)(_packed_matmul)
 
 
 def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
@@ -475,13 +519,36 @@ def _packed_matmul_into(
 ) -> None:
     m, n = output.shape
     padded_k = quantized.shape[1]
-    is_musa = quantized.device.type == "musa"
-    if is_musa:
-        block_m, block_n, block_k, num_warps, num_stages = 16, 64, 64, 4, 1
-    else:
-        block_m, block_n, block_k, num_warps, num_stages = _w4a8_tile_config(m, n, padded_k)
-    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
-    _packed_matmul[grid](
+    row_bucket = triton.next_power_of_2(m)
+    if quantized.device.type == "musa":
+        # MUSA keeps its single validated tile and the FP16 dot.
+        grid = (triton.cdiv(m, 16) * triton.cdiv(n, 64),)
+        _packed_matmul[grid](
+            quantized,
+            row_scale,
+            weight,
+            group_scale,
+            channel_scale,
+            output,
+            m,
+            row_bucket,
+            n,
+            padded_k,
+            16,
+            64,
+            64,
+            8,
+            True,
+            num_warps=4,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
+        return
+
+    def grid(meta):
+        return (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
+
+    _packed_matmul_tuned[grid](
         quantized,
         row_scale,
         weight,
@@ -489,15 +556,9 @@ def _packed_matmul_into(
         channel_scale,
         output,
         m,
+        row_bucket,
         n,
         padded_k,
-        block_m,
-        block_n,
-        block_k,
-        8,
-        is_musa,
-        num_warps=num_warps,
-        num_stages=num_stages,
         enable_fp_fusion=False,
     )
 
