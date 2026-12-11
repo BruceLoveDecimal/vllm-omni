@@ -268,6 +268,9 @@ class ViduS3MoEBackbone(nn.Module):
             if ar_kv is not None
             else None
         )
+        # Every evaluation of this chunk sees the same history until the last
+        # one commits, so its rotated K/V prefix is prepared once per layer.
+        avatar_workspaces = tuple({} for _ in self.vidu_blocks) if avatar else None
         if head is not None:
             self.forward_with_context(
                 head,
@@ -279,6 +282,7 @@ class ViduS3MoEBackbone(nn.Module):
                 commit=True,
                 caption_cache=caption_cache,
                 paged=paged,
+                avatar_workspaces=avatar_workspaces,
             )
             video = head
         else:
@@ -299,7 +303,7 @@ class ViduS3MoEBackbone(nn.Module):
                     tuple({} for _ in history),
                 )
             for evaluation, (t, next_t) in enumerate(zip(self.timesteps[:0:-1], self.timesteps[-2::-1])):
-                if window is None and caption_cache is None and paged is None:
+                if window is None and avatar_workspaces is None and caption_cache is None and paged is None:
                     velocity = self(
                         video,
                         prompt,
@@ -323,6 +327,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption_cache=caption_cache,
                         reference_cache=reference_cache,
                         paged=paged,
+                        avatar_workspaces=avatar_workspaces,
                     )
                 video = video + (next_t - t) * velocity
             if clean_sink:
@@ -337,6 +342,7 @@ class ViduS3MoEBackbone(nn.Module):
                     caption_cache=caption_cache,
                     reference_cache=reference_cache,
                     paged=paged,
+                    avatar_workspaces=avatar_workspaces,
                 )
         result = video.contiguous()
         self.prompt = prompt
@@ -386,6 +392,7 @@ class ViduS3MoEBackbone(nn.Module):
         caption_cache: list[AvatarCaptionKV] | None = None,
         reference_cache: list[AvatarReferenceKV] | None = None,
         paged: ViduS3PagedHistory | None = None,
+        avatar_workspaces: tuple[AvatarAttentionWorkspace, ...] | None = None,
     ) -> Tensor:
         time_key = torch.as_tensor(timestep, dtype=torch.float32, device="cpu").item()
         try:
@@ -406,6 +413,7 @@ class ViduS3MoEBackbone(nn.Module):
             reference_kv=reference_cache or None,
             reference_pending=reference_cache if not reference_cache else None,
             paged=paged,
+            avatar_workspaces=avatar_workspaces,
         )
         if commit:
             if paged is not None:
@@ -439,6 +447,7 @@ class ViduS3MoEBackbone(nn.Module):
         reference_kv: list[AvatarReferenceKV] | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
         paged: ViduS3PagedHistory | None = None,
+        avatar_workspaces: tuple[AvatarAttentionWorkspace, ...] | None = None,
     ):
         frames, height, width = video.shape[2:]
         head_dim = self.patch_embed[0].out_features // self.num_heads
@@ -527,6 +536,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption_pending=caption_pending,
                         reference_kv=None if reference_kv is None else reference_kv[i],
                         reference_pending=reference_pending,
+                        workspace=None if avatar_workspaces is None else avatar_workspaces[i],
                     )
                     if save_kv:
                         pending.append((*history, current) if paged is None else current)
@@ -713,6 +723,18 @@ EditingHistory = tuple[EditingKV, ...]
 
 class EditingAttentionWorkspace(TypedDict, total=False):
     kv: EditingKV
+
+
+class AvatarAttentionWorkspace(TypedDict, total=False):
+    """One layer's attention K/V for every evaluation of an Avatar chunk.
+
+    The history prefix is normalized and rotated once per chunk; each
+    evaluation writes only its own rows after it.
+    """
+
+    layout: tuple[int, ...]
+    video_kv: tuple[Tensor, Tensor]
+    audio_kv: tuple[Tensor, Tensor]
 
 
 def history_parts(history: EditingHistory, pos: EditingPositions) -> tuple[list[Tensor], list[Tensor]]:
@@ -998,6 +1020,7 @@ class MoEAttention(nn.Module):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        workspace: AvatarAttentionWorkspace | None = None,
     ):
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
@@ -1023,25 +1046,45 @@ class MoEAttention(nn.Module):
             ref_s2h = sequence_to_heads_async(self.full_qkv(refs), ref_counts, self.tp_group)
 
         identity = self.r_embed.weight[0].to(video.dtype)
-        video_keys, video_values, audio_keys, audio_values = [], [], [], []
-        if history:
-            hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
-            video_keys.append(apply_rotary(self.k_layernorm(hk), pos.history_video) + identity)
-            video_values.append(hv)
-            hak = apply_rotary(self.a_k_layernorm(hak), pos.history_audio)
-            video_keys.append(hak)
-            video_values.append(history_audio_value)
-            audio_keys.append(hak)
-            audio_values.append(history_audio_value)
+        # The attention K/V keep the order [history video, history audio,
+        # references, video, audio, caption] (audio: [history audio, audio,
+        # caption]) in buffers shared by the chunk's evaluations.
+        history_len = sum(len(key) for key, _, _, _ in history)
+        history_audio_len = sum(len(key) for _, _, key, _ in history)
+        if reference_kv is not None:
+            reference_len = len(reference_kv[0])
+        elif ref_counts is not None:
+            reference_len = sum(ref_counts)
+        else:
+            reference_len = 0
+        video_len, audio_len = sum(video_counts), sum(audio_counts)
+        caption_len = pos.caption_tokens if caption_kv is None else len(caption_kv[0])
+        layout = (history_len, history_audio_len, reference_len, video_len, audio_len, caption_len)
+        if workspace is None:
+            workspace = {}
+        if workspace.get("layout") != layout:
+            self.prepare_avatar_workspace(workspace, layout, history, pos, identity)
+        video_key, video_value = workspace["video_kv"]
+        audio_key, audio_value = workspace["audio_kv"]
+        reference_start = history_len + history_audio_len
+        video_start = reference_start + reference_len
+        audio_start = video_start + video_len
+        caption_start = audio_start + audio_len
 
         q, raw_k, v = (x.contiguous() for x in video_s2h.wait().unbind(-2))
-        q = apply_rotary(self.q_layernorm(q), pos.video) + identity
-        k = apply_rotary(self.k_layernorm(raw_k), pos.video) + identity
+        q = apply_rotary(self.q_layernorm(q), pos.video, add_bias=identity)
+        apply_rotary(self.k_layernorm(raw_k), pos.video, add_bias=identity, out=video_key[video_start:audio_start])
+        video_value[video_start:audio_start].copy_(v)
 
         audio = audio_ag.wait()
         aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
         aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
-        ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)
+        ak = apply_rotary(
+            self.a_k_layernorm(raw_ak), pos.audio, out=audio_key[history_audio_len : history_audio_len + audio_len]
+        )
+        audio_value[history_audio_len : history_audio_len + audio_len].copy_(av)
+        video_key[audio_start:caption_start].copy_(ak)
+        video_value[audio_start:caption_start].copy_(av)
 
         if caption_ag is not None:
             caption = caption_ag.wait()
@@ -1052,36 +1095,37 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
 
+        caption_end = caption_start + caption_len
+        video_key[caption_start:caption_end].copy_(ck)
+        video_value[caption_start:caption_end].copy_(cv)
+        audio_key[history_audio_len + audio_len :].copy_(ck)
+        audio_value[history_audio_len + audio_len :].copy_(cv)
+
         ref_h2s = None
         if reference_kv is not None:
             rk, rv = reference_kv
-            video_keys.append(rk)
-            video_values.append(rv)
+            video_key[reference_start:video_start].copy_(rk)
+            video_value[reference_start:video_start].copy_(rv)
         elif ref_s2h is not None:
             rq, rk, rv = (x.contiguous() for x in ref_s2h.wait().unbind(-2))
             ref_identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
             rk = apply_rotary(self.k_layernorm(rk), pos.references) + ref_identity
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
-            video_keys.append(rk)
-            video_values.append(rv)
+            video_key[reference_start:video_start].copy_(rk)
+            video_value[reference_start:video_start].copy_(rv)
             if self.c_proj is not None:
                 rq = apply_rotary(self.q_layernorm(rq), pos.references) + ref_identity
                 # Keep each image's Q quantization boundary, as in RIST2V.
                 outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
                 ref_h2s = heads_to_sequence_async(torch.cat(outputs), ref_counts, self.tp_group)
 
-        video_keys.extend((k, ak, ck))
-        video_values.extend((v, av, cv))
-        audio_keys.extend((ak, ck))
-        audio_values.extend((av, cv))
-
         # Overlap video heads_to_sequence (All-to-All) with audio/caption SDPA & proj,
         # and overlap audio/caption ReduceScatter with video/ref x_proj.
-        out = self.attend(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
+        out = self.attend(q[None], video_key[None], video_value[None])
         video_h2s = heads_to_sequence_async(out[0], video_counts, self.tp_group)
 
-        a_out = self.attend(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
+        a_out = self.attend(aq[None], audio_key[None], audio_value[None])
         audio_rs = reduce_scatter_sequence_async(self.a_proj(a_out[0].flatten(1)), audio_counts, self.tp_group)
 
         caption_rs = None
@@ -1094,6 +1138,34 @@ class MoEAttention(nn.Module):
         audio_out = audio_rs.wait()
         caption_out = caption_rs.wait() if caption_rs is not None else None
         return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
+
+    def prepare_avatar_workspace(
+        self,
+        workspace: AvatarAttentionWorkspace,
+        layout: tuple[int, ...],
+        history,
+        pos: AvatarPositions,
+        identity: Tensor,
+    ) -> None:
+        """Allocate the chunk's K/V buffers and write the normalized, rotated history once."""
+        history_len, history_audio_len, reference_len, video_len, audio_len, caption_len = layout
+        video_total = history_len + history_audio_len + reference_len + video_len + audio_len + caption_len
+        audio_total = history_audio_len + audio_len + caption_len
+        row = (self.heads, self.head_dim)
+        video_kv = (identity.new_empty((video_total, *row)), identity.new_empty((video_total, *row)))
+        audio_kv = (identity.new_empty((audio_total, *row)), identity.new_empty((audio_total, *row)))
+        if history:
+            hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
+            history_end = history_len + history_audio_len
+            apply_rotary(self.k_layernorm(hk), pos.history_video, add_bias=identity, out=video_kv[0][:history_len])
+            video_kv[1][:history_len].copy_(hv)
+            apply_rotary(self.a_k_layernorm(hak), pos.history_audio, out=audio_kv[0][:history_audio_len])
+            audio_kv[1][:history_audio_len].copy_(hav)
+            video_kv[0][history_len:history_end].copy_(audio_kv[0][:history_audio_len])
+            video_kv[1][history_len:history_end].copy_(hav)
+        workspace["layout"] = layout
+        workspace["video_kv"] = video_kv
+        workspace["audio_kv"] = audio_kv
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
         shape = (self.heads, 3, self.head_dim)
@@ -1297,6 +1369,7 @@ class MoEBlock(ViduS3BackboneBlock):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        workspace: AvatarAttentionWorkspace | None = None,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
@@ -1316,6 +1389,7 @@ class MoEBlock(ViduS3BackboneBlock):
             caption_pending=caption_pending,
             reference_kv=reference_kv,
             reference_pending=reference_pending,
+            workspace=workspace,
         )
         if rx is not None:
             refs = refs + self.norm(rx) * rg

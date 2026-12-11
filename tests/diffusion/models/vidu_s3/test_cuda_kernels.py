@@ -228,6 +228,90 @@ def test_avatar_block_gives_the_same_audio_stream_with_reused_caption_keys_and_v
         assert torch.equal(one.key, other.key) and torch.equal(one.value, other.value)
 
 
+def _fill_pro_attention(module: torch.nn.Module, generator: torch.Generator) -> None:
+    """Random W4A8 projections with in-range INT8 values, and random norms and embeddings."""
+    for name, tensor in [*module.named_parameters(), *module.named_buffers()]:
+        if name.endswith(".weight") and tensor.dtype == torch.uint8:
+            values = torch.randint(0, 256, tensor.shape, generator=generator)
+        elif name.endswith("group_scale"):
+            values = torch.randint(1, 16, tensor.shape, generator=generator)
+        elif name.endswith("channel_scale"):
+            values = torch.rand(tensor.shape, generator=generator) * 1e-3 + 1e-5
+        elif name.endswith("inv_smooth"):
+            values = torch.rand(tensor.shape, generator=generator) + 0.5
+        else:
+            values = torch.randn(tensor.shape, generator=generator) * 0.5
+        tensor.data.copy_(values.to(tensor.dtype))
+
+
+@torch.inference_mode()
+def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
+    """Reusing a chunk's K/V buffers gives the old concatenation and the same output every evaluation."""
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import AvatarPositions, MoEAttention
+
+    generator = torch.Generator().manual_seed(0)
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, height, width, frames = 256, 4, 4, 6, 3
+    head_dim = hidden // heads
+    attention = MoEAttention(hidden, heads, reference_embeddings=4, avatar=True, last=False)
+    _fill_pro_attention(attention, generator)
+    attention.to(device)
+
+    def tokens(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=generator).to(device, dtype)
+
+    past_frames, past_audio, audio_len, caption_len = 2 * frames, 50, 25, 9
+    history = [
+        (tokens(n, heads, head_dim), tokens(n, heads, head_dim), tokens(a, heads, head_dim), tokens(a, heads, head_dim))
+        for n, a in ((frames * height * width, 25), (frames * height * width, 25))
+    ]
+    pos = AvatarPositions(
+        video_rotary(((frames, height, width),), past_frames, head_dim, device, mode="exp"),
+        temporal_rotary(past_audio, audio_len, head_dim // 4, device, mode="exp"),
+        video_rotary(((past_frames, height, width),), 0, head_dim, device, mode="exp"),
+        temporal_rotary(0, past_audio, head_dim // 4, device, mode="exp"),
+        None,
+        torch.empty(0, dtype=torch.long, device=device),
+        (),
+        caption_len,
+    )
+    identity = attention.r_embed.weight[0]
+    hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
+    history_keys = apply_rotary(attention.k_layernorm(hk), pos.history_video) + identity
+    history_audio_keys = apply_rotary(attention.a_k_layernorm(hak), pos.history_audio)
+
+    workspace = {}
+    for _ in range(3):
+        video, audio, caption = (
+            tokens(frames * height * width, hidden),
+            tokens(audio_len, hidden),
+            tokens(caption_len, hidden),
+        )
+        captions_fresh, captions_reused = [], []
+        fresh = attention.avatar(video, audio, None, caption, pos, history, caption_pending=captions_fresh)
+        reused = attention.avatar(
+            video, audio, None, caption, pos, history, caption_pending=captions_reused, workspace=workspace
+        )
+        for one, other in zip(fresh, reused, strict=True):
+            if isinstance(one, tuple):
+                assert all(torch.equal(a, b) for a, b in zip(one, other, strict=True))
+            elif one is not None:
+                assert torch.equal(one, other)
+        assert fresh[0].float().abs().mean().item() > 0
+
+        raw_k, v, raw_ak, av = reused[4]
+        ck, cv = captions_reused[0]
+        k = apply_rotary(attention.k_layernorm(raw_k), pos.video) + identity
+        ak = apply_rotary(attention.a_k_layernorm(raw_ak), pos.audio)
+        video_key, video_value = workspace["video_kv"]
+        audio_key, audio_value = workspace["audio_kv"]
+        assert torch.equal(video_key, torch.cat((history_keys, history_audio_keys, k, ak, ck)))
+        assert torch.equal(video_value, torch.cat((hv, hav, v, av, cv)))
+        assert torch.equal(audio_key, torch.cat((history_audio_keys, ak, ck)))
+        assert torch.equal(audio_value, torch.cat((hav, av, cv)))
+
+
 @torch.inference_mode()
 @pytest.mark.parametrize("head_dim", [64, 128])
 def test_apply_rotary_out_and_add_bias_match_eager(head_dim):
