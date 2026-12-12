@@ -17,6 +17,7 @@ Contents
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 from collections.abc import Callable, Iterator, Sequence
@@ -566,6 +567,25 @@ def validate_prompt_segments(segments: list[PromptSegment], duration: float | No
 _WATERMARK_TEXT = "AI-generated"
 
 
+@functools.lru_cache(maxsize=8)
+def _watermark_alpha(width: int, device: torch.device) -> torch.Tensor:
+    """The watermark coverage in ``[0, 1]`` for frames *width* pixels wide, kept on *device*.
+
+    Drawing the text and uploading it for every chunk costs a host round trip
+    that stalls the device, so each width is drawn once.
+    """
+    size = max(18, width // 32)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
+    except OSError:
+        font = ImageFont.load_default(size=size)
+    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
+    mask = Image.new("L", (right - left + 1, bottom - top + 1))
+    draw = ImageDraw.Draw(mask)
+    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
+    return torch.from_numpy(np.array(mask)).to(device=device, dtype=torch.float32).div_(255)
+
+
 def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     """Stamp the mandatory "AI-generated" watermark on every frame.
 
@@ -582,16 +602,7 @@ def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     if frames.ndim == 4:
         frames = frames.unsqueeze(0)
     width, height = frames.size(-1), frames.size(-2)
-    size = max(18, width // 32)
-    try:
-        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
-    except OSError:
-        font = ImageFont.load_default(size=size)
-    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
-    mask = Image.new("L", (right - left + 1, bottom - top + 1))
-    draw = ImageDraw.Draw(mask)
-    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
-    alpha = torch.from_numpy(np.array(mask)).to(device=frames.device, dtype=torch.float32).div_(255)
+    alpha = _watermark_alpha(width, frames.device)
     # Blend in [0, 1] space, then return to [-1, 1].  The first step is
     # out-of-place: ``frames`` is an inference tensor from the decoder, and
     # in-place updates on those are forbidden outside inference mode.
