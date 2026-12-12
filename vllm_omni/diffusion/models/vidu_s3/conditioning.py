@@ -24,6 +24,7 @@ import math
 import shutil
 import subprocess
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -319,6 +320,7 @@ HEAD_SECONDS = 1 / 6  # 1/6 s silent head window
 AUDIO_SAMPLE_RATE = 48_000  # DAC operates at 48 kHz
 CHUNK_SAMPLES = 24_000  # 0.5 s = 24 000 samples per body chunk
 CHUNK_TOKENS = 25  # 24000 / 960 = 25 tokens per chunk
+DAC_CPU_WORKERS = 2  # audio chunks encoded at a time when the DAC runs on the CPU
 HEAD_TOKENS = 8  # 8000 samples / 960 ≈ 8 tokens for the head window
 
 
@@ -343,15 +345,28 @@ def encode_audio_chunks(
     *,
     overlap_tokens: int = 0,
 ) -> torch.Tensor:
-    """Encode token intervals of *waveform* independently, cropping overlap."""
+    """Encode token intervals of *waveform* independently, cropping overlap.
+
+    On the CPU, ``DAC_CPU_WORKERS`` intervals are encoded at a time. Each keeps
+    the process's thread count, because the latents' bits depend on it: more
+    threads per interval would change them, concurrent intervals do not.
+    """
     stride = audio_vae.downsampling_ratio
-    pieces = []
-    for start, stop in itertools.pairwise(token_boundaries):
+
+    def encode_interval(interval: tuple[int, int]) -> torch.Tensor:
+        start, stop = interval
         left = max(0, (start - overlap_tokens) * stride)
         right = min(waveform.shape[-1], (stop + overlap_tokens) * stride)
         latent = audio_vae.encode(waveform[..., left:right])
         drop = start - left // stride
-        pieces.append(latent[..., drop : drop + stop - start])
+        return latent[..., drop : drop + stop - start]
+
+    intervals = list(itertools.pairwise(token_boundaries))
+    if waveform.device.type == "cpu" and audio_vae.device.type == "cpu":
+        with ThreadPoolExecutor(max_workers=DAC_CPU_WORKERS) as pool:
+            pieces = list(pool.map(encode_interval, intervals))
+    else:
+        pieces = [encode_interval(interval) for interval in intervals]
     return torch.cat(pieces, dim=2)
 
 
@@ -616,6 +631,22 @@ class DACEncoderWrapper(nn.Module):
         return self.proj_out(self.encoder(x))
 
 
+@torch.no_grad()
+def fold_weight_norm(module: nn.Module) -> None:
+    """Replace every weight-normalized weight by its value, so a forward does not recompute it.
+
+    Call it on the device and dtype the module runs on: the folded weight is
+    then the one each forward would have computed.
+    """
+    for layer in module.modules():
+        if not isinstance(layer, nn.Conv1d):
+            continue
+        if nn.utils.parametrize.is_parametrized(layer, "weight"):
+            nn.utils.parametrize.remove_parametrizations(layer, "weight")
+        elif hasattr(layer, "weight_g"):
+            nn.utils.remove_weight_norm(layer)
+
+
 class DacAudioVAE(nn.Module):
     """48 kHz DAC audio VAE encoder for Vidu S3 Avatar conditioning."""
 
@@ -668,6 +699,7 @@ class DacAudioVAE(nn.Module):
 
         self.to(self.device, self.dtype)
         self.eval().requires_grad_(False)
+        fold_weight_norm(self.encoder)
 
     @torch.inference_mode()
     def encode(self, audio: torch.Tensor) -> torch.Tensor:
