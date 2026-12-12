@@ -248,7 +248,7 @@ def _fill_pro_attention(module: torch.nn.Module, generator: torch.Generator) -> 
 def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
     """Reused K/V buffers and the cached audio stream give the old concatenation and the same output."""
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
-    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import AvatarPositions, MoEAttention
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import AvatarAttentionWorkspace, AvatarPositions, MoEAttention
 
     generator = torch.Generator().manual_seed(0)
     device, dtype = torch.device("cuda", 0), torch.bfloat16
@@ -278,16 +278,17 @@ def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
         caption_len,
     )
     identity = attention.r_embed.weight[0]
-    hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
-    history_keys = apply_rotary(hk, pos.history_video) + identity
-    history_audio_keys = apply_rotary(hak, pos.history_audio)
+    history_k, history_v, history_audio_k, history_audio_v = (torch.cat(parts) for parts in zip(*history))
+    history_keys = apply_rotary(history_k, pos.history_video) + identity
+    history_audio_keys = apply_rotary(history_audio_k, pos.history_audio)
 
     # Within a chunk the audio and caption inputs stay fixed; only the video changes.
     audio, caption = tokens(audio_len, hidden), tokens(caption_len, hidden)
-    workspace = {}
+    workspace: AvatarAttentionWorkspace = {}
     for evaluation in range(3):
         video = tokens(frames * height * width, hidden)
-        captions_fresh, captions_reused = [], []
+        captions_fresh: list[torch.Tensor] = []
+        captions_reused: list[torch.Tensor] = []
         fresh = attention.avatar(video, audio, None, caption, pos, history, caption_pending=captions_fresh)
         reused = attention.avatar(
             video,
@@ -315,9 +316,9 @@ def test_pro_avatar_workspace_matches_concatenated_keys_and_values():
         video_key, video_value = workspace["video_kv"]
         audio_key, audio_value = workspace["audio_kv"]
         assert torch.equal(video_key, torch.cat((history_keys, history_audio_keys, rotated_k, rotated_ak, ck)))
-        assert torch.equal(video_value, torch.cat((hv, hav, v, av, cv)))
+        assert torch.equal(video_value, torch.cat((history_v, history_audio_v, v, av, cv)))
         assert torch.equal(audio_key, torch.cat((history_audio_keys, rotated_ak, ck)))
-        assert torch.equal(audio_value, torch.cat((hav, av, cv)))
+        assert torch.equal(audio_value, torch.cat((history_audio_v, av, cv)))
 
 
 @torch.inference_mode()

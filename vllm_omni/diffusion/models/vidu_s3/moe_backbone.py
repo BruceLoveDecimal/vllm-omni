@@ -1235,14 +1235,14 @@ class MoEAttention(nn.Module):
         video_kv = (identity.new_empty((video_total, *row)), identity.new_empty((video_total, *row)))
         audio_kv = (identity.new_empty((audio_total, *row)), identity.new_empty((audio_total, *row)))
         if history:
-            hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
+            history_k, history_v, history_audio_k, history_audio_v = (torch.cat(parts) for parts in zip(*history))
             history_end = history_len + history_audio_len
-            apply_rotary(hk, pos.history_video, add_bias=identity, out=video_kv[0][:history_len])
-            video_kv[1][:history_len].copy_(hv)
-            apply_rotary(hak, pos.history_audio, out=audio_kv[0][:history_audio_len])
-            audio_kv[1][:history_audio_len].copy_(hav)
+            apply_rotary(history_k, pos.history_video, add_bias=identity, out=video_kv[0][:history_len])
+            video_kv[1][:history_len].copy_(history_v)
+            apply_rotary(history_audio_k, pos.history_audio, out=audio_kv[0][:history_audio_len])
+            audio_kv[1][:history_audio_len].copy_(history_audio_v)
             video_kv[0][history_len:history_end].copy_(audio_kv[0][:history_audio_len])
-            video_kv[1][history_len:history_end].copy_(hav)
+            video_kv[1][history_len:history_end].copy_(history_audio_v)
         workspace["layout"] = layout
         workspace["video_kv"] = video_kv
         workspace["audio_kv"] = audio_kv

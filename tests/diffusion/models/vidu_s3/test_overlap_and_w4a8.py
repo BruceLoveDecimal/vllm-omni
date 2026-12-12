@@ -23,6 +23,8 @@ from vllm_omni.diffusion.models.vidu_s3.utils import (
     sequence_to_heads_async,
 )
 
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
 
 @pytest.mark.parametrize("counts", [(8, 8, 8, 8), (7, 6, 6, 6), (11, 11, 10, 10)])
 def test_refiner_chunked_s2h_and_h2s_exact_order(counts: tuple[int, ...]) -> None:
