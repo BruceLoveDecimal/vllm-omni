@@ -34,6 +34,7 @@ from .layers import (
     W4A8Linear,
     move_adaln_to_device,
 )
+from .overlap import yield_launch_turn
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -817,6 +818,7 @@ class ViduS3MoEBackbone(nn.Module):
                 video_counts=video_counts,
                 write=write,
             )
+            yield_launch_turn()
             if write:
                 saved.append(video_kv)
         result = gather_sequence(self.final_layer(x, step), video_counts, self.tp_group)
@@ -854,6 +856,7 @@ class ViduS3MoEBackbone(nn.Module):
                 cache_sink=cache_sink,
                 write=write,
             )
+            yield_launch_turn()
             if write:
                 saved.append(current)
         result = self.final_layer(x, step)

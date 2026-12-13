@@ -108,6 +108,7 @@ window. A new connection then completed a 37-frame session.
 | `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
 | `model_config.pro_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-pro` and `editing-pro` MoE backbone steps (requires resident stages and rejects step-dependent attention schedules). |
 | `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
+| `model_config.overlap_chunks` | `false` | Opt-in for Pro realtime serving: runs the next chunk's backbone beside the current chunk's refiner and VAE, so one stage computes while the other waits for communication. Requires resident stages and no CUDA graph capture. A live prompt update takes effect one chunk later. |
 | `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
 

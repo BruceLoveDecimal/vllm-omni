@@ -1411,6 +1411,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
     pipe.checkpoint = SimpleNamespace(backbone="bb", refiner="ref")
+    pipe.overlap_chunks = False
 
     seen: list[object] = []
 
