@@ -3,6 +3,7 @@
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -72,6 +73,19 @@ def test_a_failing_side_releases_the_other(failing):
         lane.drain(window)
         with pytest.raises(RuntimeError, match="backbone"):
             lane.take(window)
+
+
+def test_lane_records_only_cuda_inputs_for_live_prompt(monkeypatch):
+    lane = BackboneLane(torch.device("cpu"))
+    lane.stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(lane._executor, "submit", Mock())
+    host_prompt = torch.zeros(1, 2, 4)
+    device_input = Mock(is_cuda=True)
+
+    lane.submit(lambda: host_prompt, inputs=(host_prompt, device_input))
+
+    device_input.record_stream.assert_called_once_with(lane.stream)
 
 
 def test_lane_keeps_the_forward_context_of_the_step_that_started_it():

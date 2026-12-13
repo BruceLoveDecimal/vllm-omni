@@ -29,6 +29,7 @@ from vllm_omni.diffusion.forward_context import (
     is_forward_context_available,
     thread_forward_context,
 )
+from vllm_omni.platforms import current_omni_platform
 
 REFINER_SIDE = 0
 BACKBONE_SIDE = 1
@@ -89,7 +90,7 @@ class BackboneLane:
     def _bind_thread(self) -> None:
         # The current CUDA device belongs to the host thread.
         if self.stream is not None:
-            torch.cuda.set_device(self.device)
+            current_omni_platform.set_device(self.device)
 
     def submit(
         self,
@@ -106,7 +107,9 @@ class BackboneLane:
         if self.stream is not None:
             ready = torch.cuda.current_stream(self.device).record_event()
             for tensor in inputs:
-                tensor.record_stream(self.stream)
+                # Live prompt embeddings may still be on the host until prepare_caption.
+                if tensor.is_cuda:
+                    tensor.record_stream(self.stream)
         context = get_forward_context() if is_forward_context_available() else None
         return self._executor.submit(self._run, produce, turns, ready, context)
 
