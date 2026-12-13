@@ -6,12 +6,26 @@
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
 from ..utils import is_gpu_tensor
+
+
+def _safe_block_k(device: torch.device, padded_k: int | None = None) -> int:
+    """Return 64 on MUSA, sm_120+, or single-step PADDED_K <= 128 (Triton 3.x compiler bug)."""
+    if padded_k is not None and padded_k <= 128:
+        return 64
+    if device.type == "musa":
+        return 64
+    if device.type == "cuda":
+        major, _ = torch.cuda.get_device_capability(device)
+        if major >= 12:
+            return 64
+    return 128
 
 
 @triton.jit
@@ -401,11 +415,15 @@ def _w4a8_quantize_rows_kernel(
     K: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK: tl.constexpr,
+    APPLY_GELU: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
     values = tl.load(X + row.to(tl.int64) * K + columns, columns < K, other=0).to(tl.float32)
-    inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0)
+    if APPLY_GELU:
+        gelu_f32 = 0.5 * values * (1.0 + libdevice.erf(values * 0.7071067811865476))
+        values = gelu_f32.to(X.dtype.element_ty).to(tl.float32)
+    inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0.0)
     values = values * inverse
     scale = tl.maximum(tl.max(tl.abs(values), axis=0), 1.0e-8) * (1.0 / 127.0)
     quantized = libdevice.nearbyint(tl.div_rn(values, scale))
@@ -414,7 +432,7 @@ def _w4a8_quantize_rows_kernel(
     tl.store(ROW_SCALE + row, scale)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _packed_matmul(
     QUANTIZED,
     ROW_SCALE,
@@ -451,19 +469,19 @@ def _packed_matmul(
     for start in range(0, PADDED_K, BLOCK_K):
         k = start + lanes
         a = tl.load(
-            QUANTIZED + rows[:, None].to(tl.int64) * PADDED_K + k[None, :],
+            QUANTIZED + rows[:, None] * PADDED_K + k[None, :],
             rows[:, None] < M,
             other=0,
         )
         byte_offset = (k // 128) * 64 + k % 64
         packed = tl.load(
-            WEIGHT + columns[None, :].to(tl.int64) * (PADDED_K // 2) + byte_offset[:, None],
+            WEIGHT + columns[None, :] * (PADDED_K // 2) + byte_offset[:, None],
             columns[None, :] < N,
             other=0,
         ).to(tl.int32)
         nibble = (packed >> (((k % 128) // 64) * 4)[:, None]) & 15
         scale = tl.load(
-            GROUP_SCALE + columns[None, :].to(tl.int64) * (PADDED_K // 16) + (k // 16)[:, None],
+            GROUP_SCALE + columns[None, :] * (PADDED_K // 16) + (k // 16)[:, None],
             columns[None, :] < N,
             other=0,
         ).to(tl.int32)
@@ -478,7 +496,7 @@ def _packed_matmul(
     channel_scale = tl.load(CHANNEL_SCALE + columns, columns < N, other=0)
     output = (accumulator.to(tl.float32) * row_scale[:, None]) * channel_scale[None, :]
     tl.store(
-        OUTPUT + rows[:, None].to(tl.int64) * N + columns[None, :],
+        OUTPUT + rows[:, None] * N + columns[None, :],
         output,
         (rows[:, None] < M) & (columns[None, :] < N),
     )
@@ -541,13 +559,14 @@ _packed_matmul_tuned = triton.autotune(
 )(_packed_matmul)
 
 
-def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
+def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor, *, apply_gelu: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
     quantized = torch.empty((m, padded_k), device=flat.device, dtype=torch.int8)
     row_scale = torch.empty((m,), device=flat.device, dtype=torch.float32)
     if m:
         block = triton.next_power_of_2(padded_k)
+        warps = 16 if block >= 16384 else (8 if block >= 4096 else 4)
         _w4a8_quantize_rows_kernel[(m,)](
             flat,
             inv_smooth,
@@ -556,10 +575,21 @@ def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tenso
             k,
             padded_k,
             block,
-            num_warps=8 if block >= 8192 else 4,
+            apply_gelu,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
     return quantized, row_scale
+
+
+def _w4a8_tile(m: int, n: int, padded_k: int, device: torch.device) -> tuple[int, int, int, int, int]:
+    """Return ``(block_m, block_n, block_k, warps, stages)`` for W4A8 planar matmul."""
+    block_k = _safe_block_k(device, padded_k)
+    if device.type == "musa":
+        return 16, 64, block_k, 4, 1
+    block_m = 16 if m <= 16 else (32 if m <= 64 else 64)
+    block_n = 128 if n >= 128 else 64
+    return block_m, block_n, block_k, 4, 2
 
 
 def _packed_matmul_into(
@@ -688,14 +718,15 @@ def int8_weight_linear(x: Tensor, weight: Tensor, channel_scale: Tensor, inv_smo
     return output.reshape(*x.shape[:-1], n)
 
 
-def w4a8_linear(
+def _run_w4a8_linear(
     x: Tensor,
     weight: Tensor,
     group_scale: Tensor,
     channel_scale: Tensor,
     inv_smooth: Tensor,
+    *,
+    apply_gelu: bool,
 ) -> Tensor:
-    """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
@@ -728,10 +759,34 @@ def w4a8_linear(
     if x.device.type == "npu" and m:
         from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_linear as npu_w4a8_linear
 
+        if apply_gelu:
+            flat = F.gelu(flat)
         return npu_w4a8_linear(flat, weight, group_scale, channel_scale, inv_smooth).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
-            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth, apply_gelu=apply_gelu)
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+def w4a8_linear(
+    x: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+) -> Tensor:
+    """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
+    return _run_w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth, apply_gelu=False)
+
+
+def gelu_w4a8_linear(
+    x: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+) -> Tensor:
+    """Fused GELU + inverse-smoothed W4A8 projection with tail-safe smoothing."""
+    return _run_w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth, apply_gelu=True)
