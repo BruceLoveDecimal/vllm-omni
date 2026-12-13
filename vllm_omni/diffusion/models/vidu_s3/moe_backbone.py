@@ -1420,6 +1420,11 @@ class RMSNorm(nn.Module):
         return pro_rms_norm(x, self.weight)
 
 
+def norm_rotate(x: Tensor, norm: RMSNorm, phases: RotaryPhases, **kwargs) -> Tensor:
+    """Compute ``apply_rotary(norm(x), phases, **kwargs)`` in one kernel."""
+    return apply_rotary(x, phases, norm_weight=norm.weight, apply_norm=True, norm_bf16_gain=True, **kwargs)
+
+
 class Router(nn.Module):
     def __init__(self, hidden: int, experts: int, top_k: int, tp_group=None):
         super().__init__()
@@ -1667,7 +1672,7 @@ class MoEAttention(nn.Module):
         ak = apply_rotary(ak_norm, pos.audio)
         audio_out = None
         if self.c_proj is not None:
-            aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
+            aq = norm_rotate(aq, self.a_q_layernorm, pos.audio)
             if hist_ak is not None:
                 ak_cat = torch.cat((hist_ak, ak, ck))
                 av_cat = torch.cat((hist_av, av, cv))
@@ -1688,11 +1693,11 @@ class MoEAttention(nn.Module):
             rq, rk_raw, rv = qkv.unflatten(-1, shape).unbind(-2)
             rv = rv.contiguous()
             identity_ref = self.r_embed(pos.reference_ids).to(rk_raw.dtype).unsqueeze(1)
-            rk = apply_rotary(self.k_layernorm(rk_raw), pos.references) + identity_ref
+            rk = norm_rotate(rk_raw, self.k_layernorm, pos.references) + identity_ref
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
             if self.c_proj is not None:
-                rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity_ref
+                rq = norm_rotate(rq, self.q_layernorm, pos.references) + identity_ref
                 outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
                 ref_out = self._project_x(
                     torch.cat(outputs),
@@ -1759,16 +1764,17 @@ class MoEAttention(nn.Module):
         shape = (self.heads, 3, self.head_dim)
         q, k, v = self.qkv_heads(video, video_counts).unflatten(-1, shape).unbind(-2)
         identity = self.r_embed.weight[0].to(q.dtype)
-        q = apply_rotary(self.q_layernorm(q), video_rope, add_bias=identity)
-        k_norm = self.k_layernorm(k)
+        q = norm_rotate(q, self.q_layernorm, video_rope, add_bias=identity)
         k_slot = prepared_kv.key.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
         v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
-        apply_rotary(k_norm, video_rope, add_bias=identity, out=k_slot)
         if write:
+            k_norm = self.k_layernorm(k)
+            apply_rotary(k_norm, video_rope, add_bias=identity, out=k_slot)
             v_cont = v.contiguous()
             v_slot.copy_(v_cont)
             saved = (k_norm, v_cont)
         else:
+            norm_rotate(k, self.k_layernorm, video_rope, add_bias=identity, out=k_slot)
             v_slot.copy_(v)
             saved = None
         out = self.attend(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
@@ -1825,22 +1831,23 @@ class MoEAttention(nn.Module):
     ) -> tuple[Tensor, Tensor | None, EditingKV | None]:
         shape = (self.heads, 3, self.head_dim)
         q, k, v = self.qkv_heads(split_sequence(video, self.tp_group), counts).unflatten(-1, shape).unbind(-2)
-        normalized_k = self.k_layernorm(k)
-        q = apply_rotary(self.q_layernorm(q), video_rope, fused=True)
+        q = norm_rotate(q, self.q_layernorm, video_rope, fused=True)
         k_slot = prepared_kv.key.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
         v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
-        apply_rotary(normalized_k, video_rope, fused=True, out=k_slot)
         if write:
+            normalized_k = self.k_layernorm(k)
+            apply_rotary(normalized_k, video_rope, fused=True, out=k_slot)
             v_cont = v.contiguous()
             v_slot.copy_(v_cont)
             saved = (k_slot.clone() if cache_sink else normalized_k, v_cont)
         else:
+            norm_rotate(k, self.k_layernorm, video_rope, fused=True, out=k_slot)
             v_slot.copy_(v)
             saved = None
         if source is not None:
             sq, sk, sv = self.qkv_heads(split_sequence(source, self.tp_group), counts).unflatten(-1, shape).unbind(-2)
-            sq = apply_rotary(self.q_layernorm(sq), video_rope, fused=True)
-            sk = apply_rotary(self.k_layernorm(sk), video_rope, fused=True)
+            sq = norm_rotate(sq, self.q_layernorm, video_rope, fused=True)
+            sk = norm_rotate(sk, self.k_layernorm, video_rope, fused=True)
             sq = apply_rotary(sq, source_segment, low_precision=True)
             sk_slot = prepared_kv.key.narrow(0, prepared_kv.source_start, prepared_kv.source_len)
             sv_slot = prepared_kv.value.narrow(0, prepared_kv.source_start, prepared_kv.source_len)
@@ -1887,10 +1894,10 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
         identity = self.r_embed.weight[0].to(q.dtype)
-        q = apply_rotary(self.q_layernorm(q), pos.video) + identity
+        q = norm_rotate(q, self.q_layernorm, pos.video) + identity
         k_norm = self.k_layernorm(raw_k)
         k = apply_rotary(k_norm, pos.video) + identity
-        aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
+        aq = norm_rotate(aq, self.a_q_layernorm, pos.audio)
         ak_norm = self.a_k_layernorm(raw_ak)
         ak = apply_rotary(ak_norm, pos.audio)
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
@@ -1915,13 +1922,13 @@ class MoEAttention(nn.Module):
             rq, rk, rv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
             del qkv
             identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
-            rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
+            rk = norm_rotate(rk, self.k_layernorm, pos.references) + identity
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
             video_keys.append(rk)
             video_values.append(rv)
             if self.c_proj is not None:
-                rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity
+                rq = norm_rotate(rq, self.q_layernorm, pos.references) + identity
                 # Keep each image's Q quantization boundary, as in RIST2V.
                 outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
                 ref_out = self.x_proj(heads_to_sequence(torch.cat(outputs), ref_counts, self.tp_group).flatten(1))
@@ -1950,8 +1957,8 @@ class MoEAttention(nn.Module):
             size = rope.cos.shape[0]
             # Every rank holds the reference rows and the whole x_qkv.
             rq, rk, rv = (x.contiguous() for x in self.full_qkv(refs[offset : offset + size]).unbind(-2))
-            rq = apply_rotary(self.q_layernorm(rq), rope, fused=True)
-            rk = apply_rotary(self.k_layernorm(rk), rope, fused=True)
+            rq = norm_rotate(rq, self.q_layernorm, rope, fused=True)
+            rk = norm_rotate(rk, self.k_layernorm, rope, fused=True)
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
             ref_queries.append(apply_rotary(rq, reference_segment, low_precision=True))
             ref_keys.append(apply_rotary(rk, reference_segment, low_precision=True))
@@ -2000,14 +2007,14 @@ class MoEAttention(nn.Module):
         q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         normalized_k = self.k_layernorm(k)
-        q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
+        q = norm_rotate(q, self.q_layernorm, pos.video, fused=True)
         k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
             qkv = self.qkv_heads(source, counts)
             sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
             del qkv
-            sq = apply_rotary(self.q_layernorm(sq), pos.video, fused=True)
-            sk = apply_rotary(self.k_layernorm(sk), pos.video, fused=True)
+            sq = norm_rotate(sq, self.q_layernorm, pos.video, fused=True)
+            sk = norm_rotate(sk, self.k_layernorm, pos.video, fused=True)
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
             sk = apply_rotary(sk, pos.source_segment, low_precision=True)
         if source is None:
