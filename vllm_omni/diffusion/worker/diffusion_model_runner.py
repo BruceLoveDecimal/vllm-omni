@@ -1844,9 +1844,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 and current_omni_platform.is_available()
             ):
                 current_omni_platform.reset_peak_memory_stats()
-            states, input_batch, runner_output_list = self._prepare_batch_inputs(
-                states, new_request_ids, getattr(scheduler_output, "use_mixfusion", False)
-            )
+            # prepare_encode() runs vLLM layers; without the context their IR ops
+            # fall back to native kernels and encode differently from request mode.
+            with set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config):
+                states, input_batch, runner_output_list = self._prepare_batch_inputs(
+                    states, new_request_ids, getattr(scheduler_output, "use_mixfusion", False)
+                )
             if input_batch is None:
                 return BatchRunnerOutput.from_list(runner_output_list)
             attn_metadata: dict[str, Any] = {}
@@ -2068,10 +2071,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             or received_at < 0
         ):
             raise ValueError("interaction received_at must be finite and non-negative")
-        self._interaction_coordinator.enqueue_parts(
-            state,
-            parts=parts,
-            event_id=interaction["event_id"],
-            received_at=float(received_at),
-            transition_chunks=interaction.get("transition_chunks"),
-        )
+        # A prompt part is encoded while it is enqueued.
+        with set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config):
+            self._interaction_coordinator.enqueue_parts(
+                state,
+                parts=parts,
+                event_id=interaction["event_id"],
+                received_at=float(received_at),
+                transition_chunks=interaction.get("transition_chunks"),
+            )
