@@ -934,44 +934,6 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         session.audio_decoder.append(
             minimax_h3_unpack_audio_tokens(audio_rows, audio_t=int(audio_rows.shape[0]), audio_channel=2)
         )
-        decode_stream = self._decode_stream()
-        decode_started = time.perf_counter()
-        frames_device: Any = None
-        frame_start = 0
-        audio_stream: Any = None
-        audio_device: torch.Tensor | None = None
-        audio_started = 0.0
-        if decode_stream is not None:
-            # Queue the decode first, on its own stream: it waits for the clean
-            # latents and then runs alongside the launch-bound commit forward.
-            decode_stream.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(decode_stream):
-                latent.record_stream(decode_stream)
-                frame_start, frames_device = session.video_decoder.push_device(latent)
-                if final_chunk:
-                    flush_start, flushed = session.video_decoder.flush_device()
-                    if flushed is not None:
-                        if frames_device is None:
-                            frames_device = flushed
-                            frame_start = flush_start
-                        elif isinstance(frames_device, torch.Tensor):
-                            frames_device = torch.cat((frames_device, flushed), dim=0)
-                        else:
-                            frames_device = np.concatenate((frames_device, flushed), axis=0)
-            if self._tm_output_rank:
-                frame_count = 0 if frames_device is None else int(frames_device.shape[0])
-                audio_stream = self._audio_decode_stream()
-                audio_stream.wait_stream(torch.cuda.current_stream(self.device))
-                audio_started = time.perf_counter()
-                # decode_range_device may rebind audio_decoder.latents to a copy
-                # allocated on this stream; the next append (main stream) stays
-                # behind the wait_stream after the fetch below.
-                with torch.cuda.stream(audio_stream):
-                    session.audio_decoder.latents.record_stream(audio_stream)
-                    audio_device = session.audio_decoder.decode_range_device(
-                        samples_at_frame(frame_start), samples_at_frame(frame_start + frame_count)
-                    )
-
         commit_started = time.perf_counter()
         if clean_commit:
             # Sigma-zero forward with this chunk's bank: its clean K/V become history.
@@ -992,45 +954,30 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
                 session.history.rollback()
                 raise
             if self._tm_log_timings and video_rows.is_cuda:
-                # Main stream only: the overlapped decode keeps running.
                 torch.cuda.current_stream(self.device).synchronize()
         chunk_state.timings["commit"] = time.perf_counter() - commit_started
 
-        if decode_stream is None:
-            decode_started = time.perf_counter()
-            frame_start, frames_device = session.video_decoder.push_device(latent)
+        decode_started = time.perf_counter()
+        frame_start, frames_device = session.video_decoder.push_device(latent)
         # The decode runs on the device; build the next chunk's layout on the host meanwhile.
         ahead_started = time.perf_counter()
         session.prepare_ahead(completed_index=chunk.index)
         chunk_state.timings["prepare_ahead"] = time.perf_counter() - ahead_started
-        if decode_stream is not None:
-            with torch.cuda.stream(decode_stream):
-                frames = session.video_decoder.to_host(frames_device)
-            # Later work on the main stream may reuse the decoder's buffers.
-            torch.cuda.current_stream(self.device).wait_stream(decode_stream)
-        else:
-            frames = session.video_decoder.to_host(frames_device)
-            if final_chunk:
-                flush_start, flushed = session.video_decoder.flush()
-                if flushed is not None:
-                    if frames is None:
-                        frames, frame_start = flushed, flush_start
-                    else:
-                        frames = np.concatenate((frames, flushed), axis=0)
+        frames = session.video_decoder.to_host(frames_device)
+        if final_chunk:
+            flush_start, flushed = session.video_decoder.flush()
+            if flushed is not None:
+                if frames is None:
+                    frames, frame_start = flushed, flush_start
+                else:
+                    frames = np.concatenate((frames, flushed), axis=0)
         chunk_state.timings["video_decode"] = time.perf_counter() - decode_started
         num_frames = 0 if frames is None else int(frames.shape[0])
-        if audio_stream is None:
-            audio_started = time.perf_counter()
+        audio_started = time.perf_counter()
         if self._tm_output_rank:
-            if audio_stream is None:
-                audio = session.audio_decoder.decode_range(
-                    samples_at_frame(frame_start), samples_at_frame(frame_start + num_frames)
-                )
-            else:
-                assert audio_device is not None
-                with torch.cuda.stream(audio_stream):
-                    audio = audio_device.cpu().numpy()
-                torch.cuda.current_stream(self.device).wait_stream(audio_stream)
+            audio = session.audio_decoder.decode_range(
+                samples_at_frame(frame_start), samples_at_frame(frame_start + num_frames)
+            )
         else:
             # The executor returns rank 0's output; peers keep the timeline but skip the waveform decode.
             session.audio_decoder.skip_range(samples_at_frame(frame_start + num_frames))

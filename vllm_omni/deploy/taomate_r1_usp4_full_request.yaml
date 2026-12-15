@@ -60,7 +60,6 @@ stages:
       taomate_r1_height: 864
       taomate_r1_seed: 42
       taomate_r1_condition_kv_cache: true
-      taomate_h3_decode_overlap: true
       taomate_h3_vae_decoder_tile_overlap_min: 32
       taomate_h3_vae_stack_tiling: true
       ar_diffusion_kv_config:

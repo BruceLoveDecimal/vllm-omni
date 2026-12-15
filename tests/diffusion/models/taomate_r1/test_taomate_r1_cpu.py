@@ -383,7 +383,6 @@ def _r1_pipeline(**attributes):
     pipeline._r1_sessions = {}
     pipeline._r1_dump_latents_dir = None
     pipeline._r1_condition_kv = None
-    pipeline._tm_decode_overlap = False
     pipeline._tm_profile_chunk = None
     pipeline._tm_profiler = None
     pipeline._turbo_lora_specs = {}
