@@ -1,0 +1,5 @@
+arm,exact_frames,first_difference_1based,overall_psnr_db,chunk_1_db,chunk_2_db,chunk_3_db,chunk_4_db,chunk_5_db,chunk_6_db,chunk_7_db,last_frame_db,md5_cache_off,md5_cache_on
+legacy,69,70,21.332,inf,inf,26.775,23.208,21.314,20.432,15.932,13.979,cef1039958a413bdbe97dbc32a53b4c5,cb29a9a174d8df98b83ca1c7602efe0e
+lora_only,69,70,19.072,inf,inf,25.723,24.633,22.845,15.622,13.625,13.617,2376fa81bb479e50ac0bb48389e09c62,6029bfbfe5f6781350e9495cf6056ec9
+stack,243,,inf,inf,inf,inf,inf,inf,inf,inf,inf,acd5dc5407eec6f28ae38cee43522683,acd5dc5407eec6f28ae38cee43522683
+stack_c1,243,,inf,inf,inf,inf,inf,inf,inf,inf,inf,87a368ccbce402890e4d35248a350b25,87a368ccbce402890e4d35248a350b25
