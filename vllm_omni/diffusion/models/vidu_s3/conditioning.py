@@ -231,24 +231,39 @@ def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> t
         return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
+def resize_frames(rgb: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """Resize uint8 ``[T, H, W, 3]`` frames to ``(width, height)`` as ``[T, 3, H, W]`` in ``[-1, 1]``."""
+    width, height = size
+    frames = F.interpolate(
+        rgb.permute(0, 3, 1, 2).float(),
+        size=(height, width),
+        mode="bilinear",
+        align_corners=False,
+        antialias=True,
+    )
+    return frames.div_(127.5).sub_(1)
+
+
 def load_video(
     path: str | Path,
     size: tuple[int, int],
     limit: int,
     source_size: tuple[int, int],
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Load an Editing source as ``[1, 3, T, H, W]`` in ``[-1, 1]`` at 24 fps.
 
-    Frames are decoded at *source_size* and resampled to *size* with a bilinear
-    kernel that antialiases the downsample, as the reference preprocessing
-    does. *limit* is the number of frames read.
+    Frames are decoded on the CPU at *source_size* and resampled to *size* on
+    *device* with a bilinear kernel that antialiases the downsample, as the
+    reference preprocessing does. The result stays on *device*. A GPU rounds
+    the resampling differently from the CPU. *limit* is the number of frames read.
     """
     width, height = size
     source_width, source_height = source_size
     frame_bytes = source_width * source_height * 3
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
-        frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
+        frames = torch.empty((limit, 3, height, width), dtype=torch.float32, device=device)
         count = 0
         pending: list[np.ndarray] = []
         for frame in _iter_pyav_24fps_frames(Path(path), limit):
@@ -257,17 +272,15 @@ def load_video(
                 raise ValueError("Editing source changed frame dimensions during decode")
             pending.append(rgb)
             if len(pending) >= VIDEO_BATCH:
-                batch = torch.from_numpy(np.stack(pending, axis=0)).permute(0, 3, 1, 2).float()
-                batch = F.interpolate(batch, size=(height, width), mode="bilinear", align_corners=False, antialias=True)
+                batch = resize_frames(torch.from_numpy(np.stack(pending, axis=0)).to(device), size)
                 take = min(batch.shape[0], limit - count)
-                frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
+                frames[count : count + take] = batch[:take]
                 count += take
                 pending.clear()
         if pending and count < limit:
-            batch = torch.from_numpy(np.stack(pending, axis=0)).permute(0, 3, 1, 2).float()
-            batch = F.interpolate(batch, size=(height, width), mode="bilinear", align_corners=False, antialias=True)
+            batch = resize_frames(torch.from_numpy(np.stack(pending, axis=0)).to(device), size)
             take = min(batch.shape[0], limit - count)
-            frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
+            frames[count : count + take] = batch[:take]
             count += take
         check_frames(count, limit)
         return frames[:count].permute(1, 0, 2, 3).unsqueeze(0)
@@ -293,23 +306,16 @@ def load_video(
         "rgb24",
         "pipe:1",
     ]
-    frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
+    frames = torch.empty((limit, 3, height, width), dtype=torch.float32, device=device)
     count = 0
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
         while data := decoder.stdout.read(VIDEO_BATCH * frame_bytes):
             if len(data) % frame_bytes:
                 raise ValueError("Editing source did not produce complete frames at 24 fps")
-            batch = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-            batch = batch.reshape(-1, source_height, source_width, 3).permute(0, 3, 1, 2).float()
-            batch = F.interpolate(
-                batch,
-                size=(height, width),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            )
+            rgb = torch.frombuffer(bytearray(data), dtype=torch.uint8).reshape(-1, source_height, source_width, 3)
+            batch = resize_frames(rgb.to(device), size)
             take = min(batch.shape[0], limit - count)
-            frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
+            frames[count : count + take] = batch[:take]
             count += take
         if returncode := decoder.wait():
             raise subprocess.CalledProcessError(returncode, command)

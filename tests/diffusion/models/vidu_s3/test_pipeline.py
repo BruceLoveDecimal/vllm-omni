@@ -2767,6 +2767,83 @@ def test_keep_dac_resident_rejects_unsupported_setups(tmp_path, monkeypatch, var
         ViduS3Pipeline(od_config=config)
 
 
+@pytest.mark.parametrize("without_ffmpeg", [False, True])
+def test_load_video_resizes_on_the_requested_device(tmp_path, monkeypatch, without_ffmpeg):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    if without_ffmpeg:
+        monkeypatch.setattr(shutil, "which", lambda _command: None)
+    elif shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is not installed")
+    path = tmp_path / "source.mp4"
+    path.write_bytes(mux_video_audio_bytes(np.zeros((10, 36, 64, 3), dtype=np.uint8), None, fps=24.0))
+    resize_frames = conditioning.resize_frames
+    inputs = []
+
+    def record(rgb, size):
+        inputs.append((rgb.device.type, rgb.dtype, rgb.shape[0]))
+        return resize_frames(rgb, size)
+
+    monkeypatch.setattr(conditioning, "resize_frames", record)
+    video = conditioning.load_video(path, (32, 16), 10, (64, 36), device="meta")
+
+    assert video.device.type == "meta"
+    assert video.shape == (1, 3, 10, 16, 32)
+    assert inputs == [("meta", torch.uint8, 8), ("meta", torch.uint8, 2)]
+
+
+@pytest.mark.parametrize(("enabled", "expected"), [(None, "cpu"), (False, "cpu"), (True, "cuda:0")])
+def test_resize_source_on_gpu_selects_the_resize_device(tmp_path, monkeypatch, enabled, expected):
+    config = _config_for(tmp_path, "editing-mini")
+    if enabled is not None:
+        config.model_config["resize_source_on_gpu"] = enabled
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cuda:0"))
+    pipeline = ViduS3Pipeline(od_config=config)
+    devices = []
+
+    def encode_source(*_args, resize_device):
+        devices.append(resize_device)
+        raise InterruptedError
+
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_source", encode_source)
+    monkeypatch.setattr(pipeline, "_encode_text", lambda *_args: ([], []))
+    monkeypatch.setattr(pipeline, "stage_model", lambda _name: object())
+    monkeypatch.setattr(pipeline, "release", lambda: None)
+    payload = {
+        "task": "editing",
+        "text": "edit",
+        "num_frames": 9,
+        "resolution": "512",
+        "source_size": (640, 360),
+        "reference_sizes": [],
+        "video_path": "source.mp4",
+        "digests": {"source": "source"},
+    }
+    with pytest.raises(InterruptedError):
+        pipeline._prepare_rollout(payload, None)
+    assert devices == [torch.device(expected)]
+
+
+@pytest.mark.parametrize(
+    ("variant", "device", "value", "message"),
+    [
+        ("editing-mini", "cuda:0", "true", "must be a boolean"),
+        ("editing-pro", "cuda:0", True, "only supported for Editing Mini"),
+        ("avatar-mini", "cuda:0", True, "only supported for Editing Mini"),
+        ("editing-mini", "cpu", True, "only supported for Editing Mini"),
+    ],
+)
+def test_resize_source_on_gpu_rejects_unsupported_setups(tmp_path, monkeypatch, variant, device, value, message):
+    tp = 4 if variant.endswith("-pro") else 1
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=tp))
+    config.model_config["resize_source_on_gpu"] = value
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device(device))
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=config)
+
+
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])
 def test_avatar_audio_vae_checks_headroom(od_config, monkeypatch, free, stage):
     pipeline = ViduS3Pipeline(od_config=od_config)

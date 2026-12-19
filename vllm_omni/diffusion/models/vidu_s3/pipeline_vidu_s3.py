@@ -247,6 +247,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             rests on the CPU and visits the GPU for each soundtrack. A
             ``text_encoder_device`` on another GPU already holds the DAC there
             and still does. Running out of memory is not retried on the CPU.
+        resize_source_on_gpu (bool):
+            Editing Mini on CUDA or ROCm only: every rank resizes the source
+            video on its own GPU instead of the CPU (default: False). FFmpeg
+            still decodes on the CPU. The GPU rounds the resize differently,
+            so the output is not bit-identical to the default.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -357,6 +362,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("model_config.keep_dac_resident must be a boolean")
         if self.keep_dac_resident and (self.task != "avatar" or not is_gpu_device(self.device)):
             raise ValueError("model_config.keep_dac_resident is only supported for Avatar on CUDA, ROCm or MUSA")
+        self.resize_source_on_gpu = cfg.get("resize_source_on_gpu", False)
+        if not isinstance(self.resize_source_on_gpu, bool):
+            raise ValueError("model_config.resize_source_on_gpu must be a boolean")
+        if self.resize_source_on_gpu and (
+            self.task != "editing" or self.variant != "mini" or self.device.type != "cuda"
+        ):
+            raise ValueError("model_config.resize_source_on_gpu is only supported for Editing Mini on CUDA or ROCm")
         self.loaded = False
         resident = cfg.get("keep_models_resident", None if self.variant == "mini" else False)
         if resident is not None and not isinstance(resident, bool):
@@ -979,7 +991,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     "source",
                     lambda: (payload["digests"]["source"], w, h, num_frames, tuple(payload["source_size"])),
                     lambda codec=vae: encode_source(
-                        codec, payload["video_path"], (w, h), num_frames, payload["source_size"], self.device
+                        codec,
+                        payload["video_path"],
+                        (w, h),
+                        num_frames,
+                        payload["source_size"],
+                        self.device,
+                        resize_device=self.device if self.resize_source_on_gpu else torch.device("cpu"),
                     ),
                 )
                 # Each reference covers backbone area at its own aspect ratio, like a
@@ -1694,6 +1712,7 @@ def encode_source(
     num_frames: int,
     source_size: tuple[int, int],
     device: torch.device,
+    resize_device: torch.device,
 ) -> torch.Tensor:
     """Encode the first *num_frames* frames of an Editing source at the backbone canvas *size*.
 
@@ -1701,7 +1720,7 @@ def encode_source(
     padded to (at least 9 frames, then 1+4N) by repeating its last frame;
     ``num_frames`` crops the padding off the output.
     """
-    src = load_video(path, size=size, limit=num_frames, source_size=source_size).to(device)
+    src = load_video(path, size=size, limit=num_frames, source_size=source_size, device=resize_device).to(device)
     inference_frames = max(9, num_frames)
     inference_frames += (1 - inference_frames) % 4
     if padding := inference_frames - num_frames:
