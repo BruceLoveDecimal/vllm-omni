@@ -241,6 +241,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         enable_a5_dac (bool):
             Run Avatar DAC on the A5 text encoder device by default. Set to
             False to keep DAC on CPU without moving T5 or Wav2Vec2.
+        keep_dac_resident (bool):
+            Avatar on CUDA, ROCm or MUSA only: load the DAC audio encoder on
+            rank 0's GPU and keep it there (default: False). By default it
+            rests on the CPU and visits the GPU for each soundtrack. A
+            ``text_encoder_device`` on another GPU already holds the DAC there
+            and still does. Running out of memory is not retried on the CPU.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -346,6 +352,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
 
             self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
+        self.keep_dac_resident = cfg.get("keep_dac_resident", False)
+        if not isinstance(self.keep_dac_resident, bool):
+            raise ValueError("model_config.keep_dac_resident must be a boolean")
+        if self.keep_dac_resident and (self.task != "avatar" or not is_gpu_device(self.device)):
+            raise ValueError("model_config.keep_dac_resident is only supported for Avatar on CUDA, ROCm or MUSA")
         self.loaded = False
         resident = cfg.get("keep_models_resident", None if self.variant == "mini" else False)
         if resident is not None and not isinstance(resident, bool):
@@ -499,6 +510,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 speech_first = same_device(device, self.device)
         elif is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device):
             device = self.text_encoder_device
+        elif self.keep_dac_resident:
+            device = self.device
 
         def load_dac() -> None:
             path = self.model_root / "audio_vae"

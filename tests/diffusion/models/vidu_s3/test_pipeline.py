@@ -2732,6 +2732,41 @@ def test_avatar_dac_device(avatar_audio_pipeline, monkeypatch, device, encoder, 
     assert recorded["dac_device"] == (pipeline.device if expected == "npu" else torch.device(expected))
 
 
+@pytest.mark.parametrize("variant,tp", [("avatar-mini", 1), ("avatar-pro", 4)])
+@pytest.mark.parametrize(("encoder", "expected"), [("cpu", "cuda:0"), ("cuda:0", "cuda:0"), ("cuda:1", "cuda:1")])
+def test_keep_dac_resident_never_moves_the_dac(tmp_path, monkeypatch, variant, tp, encoder, expected):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=tp))
+    config.model_config["keep_dac_resident"] = True
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cuda:0"))
+    monkeypatch.setattr(pipeline_vidu_s3, "DacAudioVAE", lambda path, device: _AudioVAEDouble(device))
+    monkeypatch.setattr(pipeline_vidu_s3, "Wav2Vec2Encoder", lambda path, device: object())
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *args, **kwargs: wave)
+    pipeline = ViduS3Pipeline(od_config=config)
+    pipeline.text_encoder_device = torch.device(encoder)
+    pipeline._load_avatar_audio()
+    wave = torch.zeros(1, 2, 24_000)
+    for _ in range(2):
+        assert pipeline._encode_avatar_audio(wave, 0.5) is wave
+    assert pipeline.audio_vae.device == torch.device(expected)
+    assert pipeline.audio_vae.moves == []
+
+
+@pytest.mark.parametrize(
+    ("variant", "device", "value", "message"),
+    [
+        ("avatar-mini", "cuda:0", "true", "must be a boolean"),
+        ("editing-mini", "cuda:0", True, "only supported for Avatar"),
+        ("avatar-mini", "cpu", True, "only supported for Avatar"),
+    ],
+)
+def test_keep_dac_resident_rejects_unsupported_setups(tmp_path, monkeypatch, variant, device, value, message):
+    config = _config_for(tmp_path, variant)
+    config.model_config["keep_dac_resident"] = value
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device(device))
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=config)
+
+
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])
 def test_avatar_audio_vae_checks_headroom(od_config, monkeypatch, free, stage):
     pipeline = ViduS3Pipeline(od_config=od_config)
