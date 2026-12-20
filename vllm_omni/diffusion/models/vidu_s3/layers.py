@@ -140,7 +140,7 @@ class GatedMLP(nn.Module):
         if (
             self.tp_group is None
             and isinstance(self.linear_fc2, Int8Linear)
-            and self.linear_fc2._fp8_weight_t is not None
+            and (self.linear_fc2.quantizes_to_fp8 or self.linear_fc2._wide_scale_t is not None)
             and projected.device.type == "cuda"
         ):
             return self.linear_fc2(projected, swiglu=True)
@@ -242,8 +242,44 @@ class Int8Linear(nn.Module):
         self.register_buffer("_native_weight_scale", None, persistent=False)
         self.register_buffer("_fp8_weight_t", None, persistent=False)
         self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
+        self.register_buffer("_wide_scale_t", None, persistent=False)
         self._use_sm90_int8 = False
         self.autotune_int8 = False
+
+    @property
+    def quantizes_to_fp8(self) -> bool:
+        return self._fp8_weight_t is not None
+
+    @property
+    def takes_quantized(self) -> bool:
+        """Whether ``forward_quantized`` and the fused SwiGLU gate can run on this layer."""
+        if self._fp8_weight_t is not None or self._wide_scale_t is not None:
+            return True
+        rows, columns = self.weight.shape
+        return self._use_sm90_int8 and self.group_size in (64, 128) and columns % 128 == 0 and rows % 8 == 0
+
+    def _scale_t(self) -> Tensor:
+        """The INT8 scales as ``[groups, out_features]``."""
+        from .kernels.int8_sm90 import transposed_weight_scale
+
+        return transposed_weight_scale(self.weight_scale) if self._wide_scale_t is None else self._wide_scale_t
+
+    @torch.no_grad()
+    def widen_groups(self, group_size: int) -> None:
+        """Requantize the weight to one scale per *group_size* columns, for the SM90 wide-group product.
+
+        The product stays INT8 and INT32; only the FP32 scaling gets coarser.
+        """
+        n, k = self.weight.shape
+        groups = -(-k // group_size)
+        value = self.weight.float().view(n, -1, self.group_size) * self.weight_scale.unsqueeze(-1)
+        value = F.pad(value.view(n, k), (0, groups * group_size - k)).view(n, groups, group_size)
+        scale = value.abs().amax(dim=-1).clamp(min=1e-12) / 127.0
+        weight = (value / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+        self.weight = weight.view(n, -1)[:, :k].contiguous()
+        self._wide_scale_t = scale.t().contiguous()
+        self.weight_scale = None
+        self.group_size = group_size
 
     def enable_sm90_int8(self) -> None:
         """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
@@ -267,14 +303,27 @@ class Int8Linear(nn.Module):
         self.weight_scale = None
         self._use_sm90_int8 = False
 
+    def forward_quantized(self, quantized: Tensor, scales: Tensor, *, out: Tensor | None = None) -> Tensor:
+        """Multiply rows that are already FP8, or INT8 in this layer's groups, returning BF16."""
+        from .kernels.gemm import fp8_matmul, sm90_int8_matmul
+
+        if self._fp8_weight_t is None:
+            return sm90_int8_matmul(quantized, scales, self.weight, self._scale_t(), self.group_size, out=out)
+        return fp8_matmul(quantized, scales, self._fp8_weight_t, self._fp8_weight_scale_t, torch.bfloat16, out=out)
+
     def forward(self, x: Tensor, *, swiglu: bool = False) -> Tensor:
         if self._fp8_weight_t is not None:
             from .kernels.gemm import fp8_linear
 
             out = fp8_linear(x, self._fp8_weight_t, self._fp8_weight_scale_t, swiglu=swiglu)
             return out if self.bias is None else out + self.bias
+        if self._wide_scale_t is not None or (swiglu and self.takes_quantized):
+            from .kernels.gemm import sm90_int8_linear
+
+            out = sm90_int8_linear(x, self.weight, self._scale_t(), self.group_size, swiglu=swiglu)
+            return out if self.bias is None else out + self.bias
         if swiglu:
-            raise ValueError("swiglu=True on Int8Linear requires enable_fp8_linear()")
+            raise ValueError("swiglu=True on Int8Linear requires enable_fp8_linear() or the SM90 INT8 kernel")
         from .kernels.gemm import int8_linear
 
         if (

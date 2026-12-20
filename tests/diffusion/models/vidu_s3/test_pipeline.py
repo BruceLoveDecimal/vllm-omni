@@ -2335,6 +2335,33 @@ def test_fp8_linear_checkpoint_precision(tmp_path, monkeypatch, size, backbone, 
         assert pipe.checkpoint.refiner_precision == refiner
 
 
+def test_int8_group_size_config_validation(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.model_config["int8_group_size"] = 512
+    with pytest.raises(ValueError, match="Hopper"):
+        ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(int8_sm90, "sm90_int8_supported", lambda device: True)
+    monkeypatch.setattr(int8_sm90, "fp8_linear_supported", lambda device: True)
+    assert ViduS3Pipeline(od_config=config).int8_group_size == 512
+    for size in (64, 300, 512.0, True):
+        config.model_config["int8_group_size"] = size
+        with pytest.raises(ValueError, match="must be 256, 512 or 1024"):
+            ViduS3Pipeline(od_config=config)
+    config.model_config.update(int8_group_size=512, fp8_linear="refiner")
+    with pytest.raises(ValueError, match="fp8_linear"):
+        ViduS3Pipeline(od_config=config)
+    config.model_config.update(fp8_linear="off", refiner_precision="bf16")
+    with pytest.raises(ValueError, match="INT8 backbone and refiner"):
+        ViduS3Pipeline(od_config=config)
+    (tmp_path / "pro").mkdir()
+    pro = _config_for(tmp_path / "pro", "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    pro.model_config["int8_group_size"] = 512
+    with pytest.raises(ValueError, match="requires Mini on a single rank"):
+        ViduS3Pipeline(od_config=pro)
+
+
 def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatch):
     root = _make_model_index(tmp_path, variants=("avatar-mini",))
     monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
@@ -3309,9 +3336,11 @@ def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) 
     monkeypatch.setattr(
         dense_backbone,
         "sequence_to_heads",
-        lambda val, c, g: block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
-        .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
-        .contiguous(),
+        lambda val, c, g: (
+            block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
+            .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
+            .contiguous()
+        ),
     )
 
     def _fake_heads_to_seq(out, c, g):

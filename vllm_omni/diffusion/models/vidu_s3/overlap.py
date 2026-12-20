@@ -78,13 +78,17 @@ def yield_launch_turn() -> None:
 
 
 class BackboneLane:
-    """One host thread and one CUDA stream that own every backbone launch of a session."""
+    """One host thread and one CUDA stream that own every launch of one model in a session.
+
+    On two GPUs the refiner and the VAE get a lane of their own, so their next
+    chunk starts before the finished one has been sent.
+    """
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="vidu-s3-backbone", initializer=self._bind_thread
+            max_workers=1, thread_name_prefix="vidu-s3-lane", initializer=self._bind_thread
         )
 
     def _bind_thread(self) -> None:

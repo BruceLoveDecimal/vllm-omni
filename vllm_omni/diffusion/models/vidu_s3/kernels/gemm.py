@@ -71,7 +71,8 @@ def _swiglu_quantize_groups(
     group = tl.program_id(1).to(tl.int64)
     lanes = tl.arange(0, BLOCK_K)
     columns = group * GROUP_SIZE + lanes
-    valid = (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE)
+    # The last of several wide groups can be narrower.
+    valid = (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE) & (columns[None, :] < K)
     base = rows[:, None] * (2 * K) + columns[None, :]
     gate = tl.load(GATE_UP + base, valid, other=0).to(tl.float32)
     up = tl.load(GATE_UP + base + K, valid, other=0).to(tl.float32)
@@ -254,7 +255,7 @@ if not current_omni_platform.is_musa():
 def _prepare_quant_buffers(
     m: int, k: int, group_size: int, device: torch.device, *, transposed_scales: bool
 ) -> tuple[Tensor, Tensor, int, int, int]:
-    groups = k // group_size
+    groups = triton.cdiv(k, group_size)
     quantized = torch.empty((m, k), device=device, dtype=torch.int8)
     if transposed_scales:
         padded_m = (m + 3) // 4 * 4
@@ -266,13 +267,19 @@ def _prepare_quant_buffers(
     return quantized, scales, groups, padded_m, block_k
 
 
+def _quantize_block_m(block_k: int) -> int:
+    """Rows per tile: fewer for wide groups, whose values would not fit in registers."""
+    return 16 if block_k <= 128 else 4
+
+
 def _quantize_rows(flat: Tensor, group_size: int, *, transposed_scales: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     quantized, scales, groups, padded_m, block_k = _prepare_quant_buffers(
         m, k, group_size, flat.device, transposed_scales=transposed_scales
     )
     if m:
-        _quantize_groups[(triton.cdiv(m, 16), groups)](
+        block_m = _quantize_block_m(block_k)
+        _quantize_groups[(triton.cdiv(m, block_m), groups)](
             flat,
             quantized,
             scales,
@@ -280,7 +287,7 @@ def _quantize_rows(flat: Tensor, group_size: int, *, transposed_scales: bool = F
             k,
             groups,
             group_size,
-            16,
+            block_m,
             block_k,
             transposed_scales,
             padded_m,
@@ -299,7 +306,8 @@ def _swiglu_quantize_rows(
         m, k, group_size, flat.device, transposed_scales=transposed_scales
     )
     if m:
-        _swiglu_quantize_groups[(triton.cdiv(m, 16), groups)](
+        block_m = _quantize_block_m(block_k)
+        _swiglu_quantize_groups[(triton.cdiv(m, block_m), groups)](
             flat,
             quantized,
             scales,
@@ -307,7 +315,7 @@ def _swiglu_quantize_rows(
             k,
             groups,
             group_size,
-            16,
+            block_m,
             block_k,
             cast_intermediate,
             transposed_scales,
@@ -563,6 +571,38 @@ def swiglu_int8_linear(
     return output.reshape(*gate_up.shape[:-1], n)
 
 
+def sm90_int8_matmul(
+    quantized: Tensor,
+    scales: Tensor,
+    weight: Tensor,
+    weight_scale_t: Tensor,
+    group_size: int,
+    *,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Multiply INT8 rows by ``[N, K]`` weights whose scales cover *group_size* columns, returning BF16."""
+    from .int8_sm90 import get_sm90_module
+
+    if out is None:
+        out = torch.empty((len(quantized), len(weight)), device=quantized.device, dtype=torch.bfloat16)
+    get_sm90_module(quantized.device).group_gemm(out, quantized, scales, weight, weight_scale_t, group_size)
+    return out
+
+
+def sm90_int8_linear(
+    x: Tensor, weight: Tensor, weight_scale_t: Tensor, group_size: int, *, swiglu: bool = False
+) -> Tensor:
+    """Quantize BF16 *x*, after its SwiGLU gate if asked, and apply INT8 weights with the SM90 kernel."""
+    flat = x.reshape(-1, x.shape[-1]).contiguous()
+    with current_omni_platform.device(x.device):
+        if swiglu:
+            quantized, scales = _swiglu_quantize_rows(flat, group_size, cast_intermediate=True, transposed_scales=True)
+        else:
+            quantized, scales = _quantize_rows(flat, group_size, transposed_scales=True)
+        out = sm90_int8_matmul(quantized, scales, weight, weight_scale_t, group_size)
+    return out.reshape(*x.shape[:-1], len(weight))
+
+
 @triton.jit(do_not_specialize=["M", "STRIDE_X"])
 def _swiglu_quantize_fp8_kernel(
     X,
@@ -650,11 +690,22 @@ def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: b
         xq, xs = _swiglu_quantize_fp8(flat)
     else:
         xq, xs = ops.scaled_fp8_quant(flat, use_per_token_if_dynamic=True)
-    if m > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
-        out = ops.cutlass_scaled_mm(xq, weight_t, xs, weight_scale_t, out_dtype=x.dtype)
-    else:
-        out = torch._scaled_mm(xq, weight_t, scale_a=xs, scale_b=weight_scale_t, out_dtype=x.dtype)
-    return out.reshape(*x.shape[:-1], n)
+    return fp8_matmul(xq, xs, weight_t, weight_scale_t, x.dtype).reshape(*x.shape[:-1], n)
+
+
+def fp8_matmul(
+    xq: Tensor, xs: Tensor, weight_t: Tensor, weight_scale_t: Tensor, dtype: torch.dtype, *, out: Tensor | None = None
+) -> Tensor:
+    """Multiply quantized rows ``xq`` with per-row scales ``xs`` by FP8 weights, into ``out`` when given."""
+    from vllm import _custom_ops as ops
+
+    k, n = weight_t.shape
+    if xq.shape[0] > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
+        result = ops.cutlass_scaled_mm(xq, weight_t, xs, weight_scale_t, out_dtype=dtype)
+        return result if out is None else out.copy_(result)
+    if out is None:
+        return torch._scaled_mm(xq, weight_t, scale_a=xs, scale_b=weight_scale_t, out_dtype=dtype)
+    return torch._scaled_mm(xq, weight_t, scale_a=xs, scale_b=weight_scale_t, out_dtype=dtype, out=out)
 
 
 @triton.jit

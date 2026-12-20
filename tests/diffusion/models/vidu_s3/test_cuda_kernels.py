@@ -483,6 +483,107 @@ def test_norm_scale_matches_the_separate_operators_within_one_rounding_step(shap
     torch.testing.assert_close(actual, expected, rtol=2**-6, atol=2**-6)
 
 
+@pytest.mark.parametrize("by_selector", [False, True])
+@pytest.mark.parametrize("group_size", [0, 512])
+def test_refiner_affine_quantize_matches_the_separate_kernels(by_selector, group_size):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import refiner_affine_quantize
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import _quantize_rows
+
+    generator = torch.Generator().manual_seed(5)
+    x, residual = (torch.randn((1, 6, 2048), generator=generator).to("cuda", torch.bfloat16) for _ in range(2))
+    gate, scale = (torch.randn((2, 2048), generator=generator).to("cuda") for _ in range(2))
+    selector = torch.tensor([0, 1, 1, 0, 1, 0], device="cuda") if by_selector else None
+    if selector is None:
+        gate, scale = gate[0], scale[0]
+    expected = refiner_affine(x, gate, residual, selector=selector)
+    value, quantized, steps = refiner_affine_quantize(
+        x, scale, group_size=group_size, gate=gate, residual=residual, selector=selector
+    )
+    torch.testing.assert_close(value, expected, rtol=0, atol=0)
+    target = refiner_affine(expected, scale, selector=selector).flatten(0, 1)
+    if group_size:
+        rows, row_steps = _quantize_rows(target, group_size, transposed_scales=True)
+        torch.testing.assert_close(quantized, rows, rtol=0, atol=0)
+        torch.testing.assert_close(steps[:, :6], row_steps[:, :6], rtol=0, atol=0)
+        return
+    target = target.float()
+    torch.testing.assert_close(steps, target.abs().amax(-1, keepdim=True) / 448, rtol=1e-5, atol=0)
+    # FP8 keeps three mantissa bits, and is spaced evenly near zero.
+    assert ((quantized.float() * steps - target).abs() <= target.abs() / 16 + steps / 512).all()
+
+
+@pytest.mark.parametrize(("rows", "columns", "group_size"), [(40, 1024, 256), (200, 1024, 512), (130, 1408, 512)])
+def test_sm90_int8_matmul_matches_exact_int32_groups(rows, columns, group_size):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import sm90_int8_matmul
+    from vllm_omni.diffusion.models.vidu_s3.kernels.int8_sm90 import prepare_sm90_module, sm90_int8_supported
+
+    if not sm90_int8_supported(torch.device("cuda")) or prepare_sm90_module(torch.device("cuda")) is None:
+        pytest.skip("Requires the SM90 INT8 extension")
+    generator = torch.Generator().manual_seed(7)
+    groups = -(-columns // group_size)
+    a, b = (torch.randint(-127, 128, (n, columns), dtype=torch.int8, generator=generator) for n in (rows, 264))
+    sa = torch.rand((groups, rows), generator=generator)
+    sb = torch.rand((groups, 264), generator=generator)
+    expected = torch.zeros((rows, 264), dtype=torch.float64)
+    for group in range(groups):
+        span = slice(group * group_size, (group + 1) * group_size)
+        dot = a[:, span].long() @ b[:, span].long().t()
+        expected += dot.double() * sa[group][:, None].double() * sb[group][None].double()
+    padded = torch.zeros((groups, (rows + 3) // 4 * 4))
+    padded[:, :rows] = sa
+    actual = sm90_int8_matmul(a.cuda(), padded.cuda(), b.cuda(), sb.cuda(), group_size)
+    torch.testing.assert_close(actual.cpu().double(), expected, rtol=2**-8, atol=1e-1)
+
+
+@pytest.mark.parametrize("precision", ["fp8", "int8", "wide"])
+def test_fused_refiner_block_matches_the_separate_operators(precision):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerBlock
+    from vllm_omni.diffusion.models.vidu_s3.kernels.int8_sm90 import prepare_sm90_module, sm90_int8_supported
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    device = torch.device("cuda")
+    if precision != "fp8" and (not sm90_int8_supported(device) or prepare_sm90_module(device) is None):
+        pytest.skip("Requires the SM90 INT8 extension")
+    torch.manual_seed(11)
+    block = RefinerBlock(1024, 8, 1408, avatar=True, quantized=True)
+    for module in block.modules():
+        if isinstance(module, Int8Linear):
+            module.weight.copy_(torch.randint(-127, 128, module.weight.shape, dtype=torch.int8))
+            module.weight_scale.fill_(1e-4)
+    block.x_adamod = block.a_adamod = None
+    block.register_buffer("x_modulation", torch.rand((2, 4, 1024)), persistent=False)
+    block.register_buffer("a_modulation", torch.rand((4, 1024)), persistent=False)
+    block = block.to(device).requires_grad_(False)
+    for module in block.modules():
+        if isinstance(module, Int8Linear):
+            if precision == "fp8":
+                module.enable_fp8_linear()
+            elif precision == "wide":
+                module.widen_groups(512)
+            else:
+                module.enable_sm90_int8()
+    frames, height, width = 3, 4, 6
+    tokens = height * width
+    video = torch.randn((1, frames * tokens, 1024), device=device, dtype=torch.bfloat16)
+    audio = torch.randn((1, 5, 1024), device=device, dtype=torch.bfloat16)
+    selector = (torch.arange(frames * tokens, device=device) >= tokens).long()
+    ropes = (
+        video_rotary(((frames, height, width),), 0, 128, device, mode="exp"),
+        temporal_rotary(0, 5, 32, device, mode="exp", interpolation=1.0),
+    )
+    separate = block(video, audio, selector, *ropes)
+    block.fused = True
+    fused = block(video, audio, selector, *ropes)
+    if precision != "fp8":
+        # The fused FP8 quantization does not round through BF16 the same way.
+        torch.testing.assert_close(fused, separate, rtol=0, atol=0)
+    kept, dropped = block(video, audio, selector, *ropes, tokens)
+    assert dropped is None
+    torch.testing.assert_close(kept, fused[0][:, tokens:], rtol=0, atol=0)
+
+
 def _editing_backbone(quantized: bool):
     from vllm_omni.diffusion.models.vidu_s3 import dense_backbone as dense
     from vllm_omni.diffusion.models.vidu_s3.layers import CaptionEmbedding, RMSNorm

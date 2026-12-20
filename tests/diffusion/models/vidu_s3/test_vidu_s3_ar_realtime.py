@@ -59,10 +59,14 @@ class _Codec:
     ("task", "abort", "overlap", "fail_window"),
     [
         (task, abort, overlap, None)
-        for overlap in (False, True)
+        for overlap in (False, "one device", "split devices")
         for task, abort in (("avatar", False), ("avatar", True), ("editing", False))
     ]
-    + [("avatar", False, True, failure) for failure in (0, 1, "device")],
+    + [
+        ("avatar", False, overlap, failure)
+        for overlap in ("one device", "split devices")
+        for failure in (0, 1, "device")
+    ],
 )
 def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, overlap, fail_window):
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
@@ -124,6 +128,9 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
     pipe.backbone = SimpleNamespace(infer=infer, reset=lambda: None)
     if overlap:
         pipe._backbone_lane = BackboneLane(torch.device("cpu"))
+    if overlap == "split devices":
+        pipe.refiner_device = torch.device("cpu")
+        pipe._refiner_lane = BackboneLane(torch.device("cpu"))
     if task == "avatar":
         monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_args, **_kwargs: torch.zeros(1, 65, 58))
         state = StepRequestState(
@@ -157,7 +164,6 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
 
     monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
     if fail_window is not None:
-        lane = pipe._backbone_lane
         denoise = pipe._denoise_window
 
         def fail_after_append(rollout, index, live_prompt, *, ar_kv):
@@ -167,14 +173,14 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             return result
 
         monkeypatch.setattr(pipe, "_denoise_window", fail_after_append)
-        drain = lane.drain
+        drain = BackboneLane.drain
         pages_at_drain: list[int] = []
 
-        def observe_drain(window):
-            drain(window)
+        def observe_drain(lane, work):
+            drain(lane, work)
             pages_at_drain.append(runner.kv_cache.manager.block_pool.get_num_free_blocks())
 
-        monkeypatch.setattr(lane, "drain", observe_drain)
+        monkeypatch.setattr(BackboneLane, "drain", observe_drain)
         error = "backbone failed after KV append"
         if fail_window in (1, "device"):
             runner.execute_stepwise(scheduler_output())
@@ -182,17 +188,18 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             error = "asynchronous backbone kernel failed"
             completion_event = Mock()
             completion_event.synchronize.side_effect = RuntimeError(error)
-            window, _ = pipe._next_window.result()
-            monkeypatch.setattr(pipe._next_window, "result", lambda: (window, completion_event))
+            work = pipe._next_window if overlap == "one device" else pipe._next_frames
+            result, _ = work.result()
+            monkeypatch.setattr(work, "result", lambda: (result, completion_event))
         with pytest.raises(RuntimeError, match=error):
             runner.execute_stepwise(scheduler_output())
         assert state.request_id not in runner.state_cache
         assert state.request_id not in runner._sessions
         assert state.request_id not in runner._stepwise_chunk_started
         assert len(runner._perf_e2e_times) == int(fail_window != 0)
-        assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
+        assert pages_at_drain and max(pages_at_drain) < free_pages
         assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
-        assert pipe._next_window is None
+        assert pipe._next_window is None and pipe._next_frames is None
         assert pipe._active_session is None
         return
 
@@ -230,7 +237,7 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
                 assert chunks[-1].prompt.size(-2) == 3
     assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
     assert pipe._active_session is None
-    assert pipe._next_window is None
+    assert pipe._next_window is None and pipe._next_frames is None
     assert not pipe.vae.started
 
 

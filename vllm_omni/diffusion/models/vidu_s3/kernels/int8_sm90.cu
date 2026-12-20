@@ -252,6 +252,191 @@ group_gemm_kernel(
 #endif
 }
 
+// Groups of stages_per_group * 128 columns: each group accumulates in INT32 over
+// several stages, so the FP32 scaling runs once per group and not once per 64 columns.
+template <int BLOCK_M, int BLOCK_N, int STAGES, int GROUP_M>
+__global__ void __launch_bounds__(Cfg<BLOCK_M, BLOCK_N, 128, STAGES>::THREADS, 1)
+wide_group_gemm_kernel(
+    const __grid_constant__ CUtensorMap tm_a,
+    const __grid_constant__ CUtensorMap tm_b,
+    const __grid_constant__ CUtensorMap tm_sfa,
+    const __grid_constant__ CUtensorMap tm_sfb,
+    __nv_bfloat16* __restrict__ out,
+    int M,
+    int N,
+    int K,
+    int stages_per_group) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  using C = Cfg<BLOCK_M, BLOCK_N, 128, STAGES>;
+  static_assert(BLOCK_N == 128, "64x128 WGMMA");
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
+  auto smem_a = [&](int s) { return smem + s * C::A_BYTES; };
+  auto smem_b = [&](int s) { return smem + STAGES * C::A_BYTES + s * C::B_BYTES; };
+  float* sfa_base = reinterpret_cast<float*>(smem + STAGES * (C::A_BYTES + C::B_BYTES));
+  float* sfb_base = sfa_base + STAGES * BLOCK_M;
+  Barrier* full = reinterpret_cast<Barrier*>(sfb_base + STAGES * BLOCK_N);
+  Barrier* empty = full + STAGES;
+
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int producer_warp = C::MATH_WG * 4;
+
+  const int tiles_m = (M + BLOCK_M - 1) / BLOCK_M;
+  const int tiles_n = (N + BLOCK_N - 1) / BLOCK_N;
+  const int pid = blockIdx.x;
+  const int per_group = GROUP_M * tiles_n;
+  const int first_m = (pid / per_group) * GROUP_M;
+  const int rows = min(tiles_m - first_m, GROUP_M);
+  const int m0 = (first_m + (pid % per_group) % rows) * BLOCK_M;
+  const int n0 = ((pid % per_group) / rows) * BLOCK_N;
+  const int k_stages = K / C::BLOCK_K;
+  const int groups = (k_stages + stages_per_group - 1) / stages_per_group;
+
+  if (warp == producer_warp && lane == 0) {
+    cute::prefetch_tma_descriptor(&tm_a);
+    cute::prefetch_tma_descriptor(&tm_b);
+    cute::prefetch_tma_descriptor(&tm_sfa);
+    cute::prefetch_tma_descriptor(&tm_sfb);
+    for (int s = 0; s < STAGES; ++s) {
+      full[s].init(1);
+      empty[s].init(C::MATH_WG * 4);
+    }
+    cutlass::arch::fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (warp >= producer_warp) {
+    cutlass::arch::warpgroup_reg_dealloc<40>();
+    if (warp == producer_warp && lane == 0) {
+      for (int ks = 0; ks < k_stages; ++ks) {
+        const int s = ks % STAGES;
+        empty[s].wait(((ks / STAGES) & 1) ^ 1);
+        uint64_t* bar = reinterpret_cast<uint64_t*>(&full[s]);
+        const int group = ks / stages_per_group;
+        cute::SM90_TMA_LOAD_2D::copy(&tm_a, bar, 0, smem_a(s), ks * C::BLOCK_K, m0);
+        cute::SM90_TMA_LOAD_2D::copy(&tm_b, bar, 0, smem_b(s), ks * C::BLOCK_K, n0);
+        cute::SM90_TMA_LOAD_2D::copy(&tm_sfa, bar, 0, sfa_base + s * BLOCK_M, m0, group);
+        cute::SM90_TMA_LOAD_2D::copy(&tm_sfb, bar, 0, sfb_base + s * BLOCK_N, n0, group);
+        full[s].arrive_and_expect_tx(C::STAGE_BYTES);
+      }
+    }
+    return;
+  }
+
+  cutlass::arch::warpgroup_reg_alloc<232>();
+  const int wg = threadIdx.x / 128;
+  const int r0 = (warp % 4) * 16 + lane / 4;
+  const int r1 = r0 + 8;
+  const int cq = (lane % 4) * 2;
+  float acc[C::NA];
+#pragma unroll
+  for (int i = 0; i < C::NA; ++i) {
+    acc[i] = 0.f;
+  }
+  uint32_t d0[C::NA], d1[C::NA];
+
+  auto release = [&](int ks) {
+    if (lane == 0) {
+      empty[ks % STAGES].arrive();
+    }
+  };
+
+  auto issue = [&](int ks, uint32_t (&d)[C::NA], auto first_c) {
+    constexpr bool first = decltype(first_c)::value;
+    const int s = ks % STAGES;
+    full[s].wait((ks / STAGES) & 1);
+#pragma unroll
+    for (int i = 0; i < C::NA; ++i) {
+      cute::warpgroup_fence_operand(d[i]);
+    }
+    cute::warpgroup_arrive();
+#pragma unroll
+    for (int k = 0; k < C::BLOCK_K / 32; ++k) {
+      const uint64_t da = smem_desc_sw128(smem_a(s) + wg * 64 * C::BLOCK_K + k * 32);
+      const uint64_t db = smem_desc_sw128(smem_b(s) + k * 32);
+      wgmma_s8_64x128(da, db, d, !first || k > 0);
+    }
+    cute::warpgroup_commit_batch();
+  };
+
+  // Scale the finished group whose last stage is ks, then hand that stage back.
+  auto promote = [&](int ks, uint32_t (&d)[C::NA]) {
+#pragma unroll
+    for (int i = 0; i < C::NA; ++i) {
+      cute::warpgroup_fence_operand(d[i]);
+    }
+    const int s = ks % STAGES;
+    const float* sa = sfa_base + s * BLOCK_M + wg * 64;
+    const float* sb = sfb_base + s * BLOCK_N;
+    const float a0 = sa[r0];
+    const float a1 = sa[r1];
+    float2 b[C::NC];
+#pragma unroll
+    for (int i = 0; i < C::NC; ++i) {
+      b[i] = *reinterpret_cast<const float2*>(sb + i * 8 + cq);
+    }
+    __syncwarp();
+    release(ks);
+#pragma unroll
+    for (int i = 0; i < C::NC; ++i) {
+      acc[i * 4 + 0] = __fmaf_rn(exact_i2f(d[i * 4 + 0]), a0 * b[i].x, acc[i * 4 + 0]);
+      acc[i * 4 + 1] = __fmaf_rn(exact_i2f(d[i * 4 + 1]), a0 * b[i].y, acc[i * 4 + 1]);
+      acc[i * 4 + 2] = __fmaf_rn(exact_i2f(d[i * 4 + 2]), a1 * b[i].x, acc[i * 4 + 2]);
+      acc[i * 4 + 3] = __fmaf_rn(exact_i2f(d[i * 4 + 3]), a1 * b[i].y, acc[i * 4 + 3]);
+    }
+  };
+
+  // Start one group in d while the previous group, held in done, is scaled.
+  auto run_group = [&](int group, uint32_t (&d)[C::NA], uint32_t (&done)[C::NA]) {
+    const int begin = group * stages_per_group;
+    const int end = min(begin + stages_per_group, k_stages);
+    issue(begin, d, std::true_type{});
+    if (group > 0) {
+      cute::warpgroup_wait<1>();
+      promote(begin - 1, done);
+    }
+#pragma unroll 1
+    for (int ks = begin + 1; ks < end; ++ks) {
+      issue(ks, d, std::false_type{});
+      cute::warpgroup_wait<1>();
+      release(ks - 1);
+    }
+  };
+
+#pragma unroll 1
+  for (int group = 0; group < groups; group += 2) {
+    run_group(group, d0, d1);
+    if (group + 1 < groups) {
+      run_group(group + 1, d1, d0);
+    }
+  }
+  cute::warpgroup_wait<0>();
+  if (groups & 1) {
+    promote(k_stages - 1, d0);
+  } else {
+    promote(k_stages - 1, d1);
+  }
+
+  const int row0 = m0 + wg * 64 + r0;
+  const int row1 = row0 + 8;
+#pragma unroll
+  for (int i = 0; i < C::NC; ++i) {
+    const int col = n0 + i * 8 + cq;
+    if (col < N) {
+      if (row0 < M) {
+        *reinterpret_cast<__nv_bfloat162*>(out + size_t(row0) * N + col) =
+            __floats2bfloat162_rn(acc[i * 4 + 0], acc[i * 4 + 1]);
+      }
+      if (row1 < M) {
+        *reinterpret_cast<__nv_bfloat162*>(out + size_t(row1) * N + col) =
+            __floats2bfloat162_rn(acc[i * 4 + 2], acc[i * 4 + 3]);
+      }
+    }
+  }
+#endif
+}
+
 inline CUtensorMap make_tma_2d(
     void* ptr,
     CUtensorMapDataType dtype,
@@ -283,7 +468,7 @@ inline CUtensorMap make_tma_2d(
   return map;
 }
 
-template <int BM, int BN, int GS, int ST>
+template <int BM, int BN, int GS, int ST, bool WIDE = false>
 void launch_impl(
     const at::Tensor& a,
     const at::Tensor& sfa_t,
@@ -292,9 +477,10 @@ void launch_impl(
     at::Tensor& out,
     int M,
     int N,
-    int K) {
+    int K,
+    int stages_per_group = 1) {
   using C = Cfg<BM, BN, GS, ST>;
-  const int groups = K / GS;
+  const int groups = static_cast<int>(sfa_t.size(0));
   const CUtensorMap tm_a = make_tma_2d(
       a.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, K, M, K, C::BLOCK_K, BM, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap tm_b = make_tma_2d(
@@ -318,7 +504,13 @@ void launch_impl(
       C::UNITS,
       CU_TENSOR_MAP_SWIZZLE_NONE);
 
-  auto kernel = group_gemm_kernel<BM, BN, GS, ST, 8>;
+  auto kernel = [] {
+    if constexpr (WIDE) {
+      return wide_group_gemm_kernel<BM, BN, ST, 16>;
+    } else {
+      return group_gemm_kernel<BM, BN, GS, ST, 8>;
+    }
+  }();
   const int dev_idx = a.device().index();
   static std::mutex attr_mutex;
   static bool attr_set[32] = {};
@@ -336,8 +528,13 @@ void launch_impl(
 
   const int tiles = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
-  kernel<<<dim3(tiles), dim3(C::THREADS), C::SMEM, stream>>>(
-      tm_a, tm_b, tm_sfa, tm_sfb, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), M, N, K);
+  auto* output = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  if constexpr (WIDE) {
+    kernel<<<dim3(tiles), dim3(C::THREADS), C::SMEM, stream>>>(
+        tm_a, tm_b, tm_sfa, tm_sfb, output, M, N, K, stages_per_group);
+  } else {
+    kernel<<<dim3(tiles), dim3(C::THREADS), C::SMEM, stream>>>(tm_a, tm_b, tm_sfa, tm_sfb, output, M, N, K);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -360,11 +557,15 @@ void group_gemm(
   const int64_t k = a.size(1);
   const int64_t n = b.size(0);
   TORCH_CHECK(b.size(1) == k && out.size(0) == m && out.size(1) == n, "vidu_s3_int8_sm90: shape mismatch");
-  TORCH_CHECK(group_size == 64 || group_size == 128, "vidu_s3_int8_sm90: group_size must be 64 or 128");
+  TORCH_CHECK(group_size == 64 || (group_size > 0 && group_size % 128 == 0),
+              "vidu_s3_int8_sm90: group_size must be 64 or a multiple of 128");
   TORCH_CHECK(k > 0 && k % 128 == 0, "vidu_s3_int8_sm90: K must be positive and a multiple of 128");
-  TORCH_CHECK(sfa_t.size(0) == k / group_size && sfa_t.size(1) >= m && sfa_t.size(1) % 4 == 0,
+  // Only the wide kernel lets the last group be narrower.
+  TORCH_CHECK(group_size > 128 || k % group_size == 0, "vidu_s3_int8_sm90: K must be a multiple of group_size");
+  const int64_t groups = (k + group_size - 1) / group_size;
+  TORCH_CHECK(sfa_t.size(0) == groups && sfa_t.size(1) >= m && sfa_t.size(1) % 4 == 0,
               "vidu_s3_int8_sm90: sfa_t shape must be [groups, padded_m]");
-  TORCH_CHECK(sfb_t.size(0) == k / group_size && sfb_t.size(1) == n,
+  TORCH_CHECK(sfb_t.size(0) == groups && sfb_t.size(1) == n,
               "vidu_s3_int8_sm90: sfb_t shape must be [groups, N]");
   TORCH_CHECK(n > 0 && n % 8 == 0, "vidu_s3_int8_sm90: N must be positive and divisible by 8");
   if (m == 0) {
@@ -376,6 +577,13 @@ void group_gemm(
       launch_impl<64, 128, 64, 4>(a, sfa_t, b, sfb_t, out, int(m), int(n), int(k));
     } else {
       launch_impl<128, 128, 64, 4>(a, sfa_t, b, sfb_t, out, int(m), int(n), int(k));
+    }
+  } else if (group_size > 128) {
+    const int stages = static_cast<int>(group_size / 128);
+    if (m <= 64) {
+      launch_impl<64, 128, 128, 5, true>(a, sfa_t, b, sfb_t, out, int(m), int(n), int(k), stages);
+    } else {
+      launch_impl<128, 128, 128, 5, true>(a, sfa_t, b, sfb_t, out, int(m), int(n), int(k), stages);
     }
   } else {
     if (m <= 64) {

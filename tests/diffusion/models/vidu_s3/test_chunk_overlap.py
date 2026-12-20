@@ -81,7 +81,9 @@ def test_chunk_barrier_does_not_wait_for_prefetch(monkeypatch, launched):
     window.done.return_value = launched
     event = Mock()
     window.result.return_value = (Mock(), event)
-    pipe = SimpleNamespace(output_device=torch.device("cuda"), device=torch.device("cuda"), _next_window=window)
+    pipe = SimpleNamespace(
+        output_device=torch.device("cuda"), device=torch.device("cuda"), _next_window=window, _next_frames=None
+    )
     stream = Mock()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     device_sync = Mock()
@@ -101,7 +103,9 @@ def test_chunk_barrier_surfaces_completed_launch_failure(monkeypatch):
     window = Mock()
     window.done.return_value = True
     window.result.side_effect = RuntimeError("backbone launch failed")
-    pipe = SimpleNamespace(output_device=torch.device("cuda"), device=torch.device("cuda"), _next_window=window)
+    pipe = SimpleNamespace(
+        output_device=torch.device("cuda"), device=torch.device("cuda"), _next_window=window, _next_frames=None
+    )
     monkeypatch.setattr(torch.cuda, "current_stream", Mock())
     with pytest.raises(RuntimeError, match="backbone launch failed"):
         vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe)

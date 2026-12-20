@@ -300,6 +300,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Mini on CUDA only: run each backbone block's norm, scale and
             residual add as one kernel (default: False). Rounding can differ
             from the separate operators, so the output is not bit-identical.
+        int8_group_size (int):
+            Mini on one Hopper GPU per stage only: requantize the INT8 weights
+            and activations to one scale per this many columns, for example
+            512 (default: unset, the checkpoint's 64 and 128). The products
+            stay INT8. Faster, and closer to the checkpoint than ``fp8_linear``.
         backbone_timesteps (list[float]):
             Mini only: the backbone's Euler schedule from 0 to 1. Defaults to
             the trained one; fewer steps are faster and change the output.
@@ -477,6 +482,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
         self.sm90_int8_kernel = sm90_int8_kernel
+        self.int8_group_size = cfg.get("int8_group_size")
+        if self.int8_group_size is not None:
+            self._check_int8_group_size(od_config)
         enable_vae_fast_path = cfg.get(
             "enable_vae_fast_path",
             _default_enable_vae_fast_path(self.variant, od_config),
@@ -498,6 +506,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
         self._backbone_lane: BackboneLane | None = None
         self._next_window: Future | None = None
+        self._refiner_lane: BackboneLane | None = None
+        self._next_frames: Future | None = None
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -770,6 +780,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if fp8_linear == "all":
             backbone.enable_fp8_linear()
             current_omni_platform.empty_cache()
+        elif getattr(self, "int8_group_size", None) is not None:
+            self._widen_int8_groups(backbone)
         elif getattr(self, "sm90_int8_kernel", False):
             backbone.enable_sm90_int8()
         if getattr(self, "fused_backbone_norm", False):
@@ -779,6 +791,29 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if getattr(self, "editing_cuda_graph", False):
             backbone.enable_editing_graph(concurrent=self.split_devices)
         return backbone
+
+    def _check_int8_group_size(self, od_config: OmniDiffusionConfig) -> None:
+        from .kernels.int8_sm90 import sm90_int8_supported
+
+        size = self.int8_group_size
+        if type(size) is not int or size not in (256, 512, 1024):
+            raise ValueError("model_config.int8_group_size must be 256, 512 or 1024")
+        if self.variant != "mini" or od_config.parallel_config.world_size != 1:
+            raise ValueError("model_config.int8_group_size requires Mini on a single rank")
+        if self.fp8_linear != "off":
+            raise ValueError("model_config.int8_group_size cannot be combined with fp8_linear")
+        if (self.checkpoint.backbone_precision, self.checkpoint.refiner_precision) != ("int8", "int8"):
+            raise ValueError("model_config.int8_group_size requires INT8 backbone and refiner weights")
+        if not sm90_int8_supported(self.device):
+            raise ValueError("model_config.int8_group_size requires an NVIDIA Hopper (SM90) GPU")
+
+    def _widen_int8_groups(self, model: nn.Module) -> None:
+        from .kernels.int8_sm90 import prepare_sm90_module
+
+        if prepare_sm90_module(model.device) is None:
+            raise RuntimeError("model_config.int8_group_size needs the SM90 INT8 extension, which could not be built")
+        model.widen_int8_groups(self.int8_group_size)
+        current_omni_platform.empty_cache()
 
     def load_refiner(self) -> nn.Module:
         from .dense_refiner import ViduS3DenseRefiner
@@ -798,6 +833,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if fp8_linear in ("refiner", "all"):
             refiner.enable_fp8_linear()
             current_omni_platform.empty_cache()
+        elif getattr(self, "int8_group_size", None) is not None:
+            self._widen_int8_groups(refiner)
         elif getattr(self, "sm90_int8_kernel", False):
             refiner.enable_sm90_int8()
         elif self.variant == "pro" and current_omni_platform.is_cuda():
@@ -832,6 +869,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone = self.load_backbone()
             if self.split_devices:
                 self._backbone_lane = BackboneLane(self.device)
+                self._refiner_lane = BackboneLane(self.output_device)
             if self.checkpoint.backbone_precision == "w4a8" and current_omni_platform.is_cuda():
                 # The first avatar chunk carries one latent frame more than the
                 # body chunks; editing chunks and conditions are smaller.
@@ -936,19 +974,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def drain_ar_diffusion_session(self, session_id: str) -> None:
         """Wait for the backbone work that outlived its step, before its KV is released."""
-        if self._active_session == session_id and self._next_window is not None:
-            window, self._next_window = self._next_window, None
+        if self._active_session != session_id:
+            return
+        window, self._next_window = self._next_window, None
+        frames, self._next_frames = self._next_frames, None
+        if window is not None:
             self._backbone_lane.drain(window)
+        if frames is not None:
+            self._refiner_lane.drain(frames)
 
     def synchronize_ar_diffusion_chunk(self) -> None:
         """Finish the current chunk without waiting for the next backbone window."""
-        prefetch = self._next_window
-        if prefetch is None or self.device.type != "cuda":
+        ahead = [work for work in (self._next_window, self._next_frames) if work is not None]
+        if not ahead or self.device.type != "cuda":
             current_omni_platform.synchronize()
             return
         torch.cuda.current_stream(self.output_device).synchronize()
-        if prefetch.done():
-            prefetch.result()
+        for work in ahead:
+            if work.done():
+                work.result()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         if self._active_session != session_id:
@@ -1342,9 +1386,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         frames = self.vae.decode_chunk(refined)
         if not last:
             rollout.reference = self.vae.encode(frames[:, :, -1:], image=True)
-        frames = frames[:, :, : rollout.num_frames - rollout.emitted_frames]
+        decoded = max(0, 4 * rollout.latent_start - 3)
+        frames = frames[:, :, : rollout.num_frames - decoded]
         rollout.latent_start += lr.size(2)
-        rollout.emitted_frames += frames.size(2)
         return watermark_frames(frames) if rollout.output_rank and frames.size(2) else frames
 
     def prepare_encode(self, state: StepRequestState, **_kwargs) -> StepRequestState:
@@ -1420,6 +1464,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             inputs=() if live_prompt is None else (live_prompt,),
         )
 
+    def _launch_frames(self, state: StepRequestState, index: int) -> Future:
+        """Start refining and decoding chunk ``index`` on the second GPU, whose window is already launched."""
+        rollout: _ViduS3Rollout = state.extra["vidu_s3"]
+        window, self._next_window = self._next_window, None
+        last = index + 1 == state.total_chunks
+
+        def produce() -> torch.Tensor:
+            frames = self._refine_window(rollout, self._backbone_lane.take(window), index, last=last)
+            return torch.from_numpy(frames_to_host_rgb(frames[0]))
+
+        return self._refiner_lane.submit(produce)
+
     def denoise_step(
         self, input_batch: InputBatch, *, states: Sequence[StepRequestState] | None = None
     ) -> dict[str, Exception | None]:
@@ -1428,7 +1484,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise RuntimeError("Vidu S3 realtime requires one bound AR Diffusion session")
         state = states[0]
         rollout: _ViduS3Rollout = state.extra["vidu_s3"]
-        if self._backbone_lane is not None:
+        if self.split_devices:
+            if self._next_frames is None:
+                self._next_window = self._launch_window(state, state.chunk_index)
+                self._next_frames = self._launch_frames(state, state.chunk_index)
+            # A prompt applied at this chunk's boundary reaches the next window.
+            if state.chunk_index + 1 < state.total_chunks:
+                self._next_window = self._launch_window(state, state.chunk_index + 1)
+        elif self._backbone_lane is not None:
             if self._next_window is None:
                 self._next_window = self._launch_window(state, state.chunk_index)
             rollout.pending_window = self._backbone_lane.take(self._next_window)
@@ -1445,7 +1508,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         state.step_in_chunk += 1
         return {state.request_id: None}
 
-    def post_decode(self, state: StepRequestState, **_kwargs) -> DiffusionOutput:
+    def _refine_pending(self, state: StepRequestState, *, finished: bool) -> torch.Tensor:
+        """Refine and decode the pending window, overlapped with the next one when enabled."""
         rollout: _ViduS3Rollout = state.extra["vidu_s3"]
         lr = rollout.pending_window
         if lr is None:
@@ -1455,29 +1519,48 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone.to("cpu")
             self.refiner.to(self.device)
         index = state.chunk_index
-        frame_start = rollout.emitted_frames
-        finished = index + 1 == state.total_chunks
-        expected_frames = self.peek_chunk_media(state).num_media_frames
         overlap = self._backbone_lane is not None and not finished
         turn = nullcontext()
-        if self.split_devices:
-            if overlap:
-                self._next_window = self._launch_window(state, index + 1)
-            turn = self._on_output_device()
-        elif overlap and index > 0:
+        if overlap and index > 0:
             turns = LaunchTurns()
             self._next_window = self._launch_window(state, index + 1, turns=turns)
             turn = turns.hold(REFINER_SIDE)
         with turn:
             frames = self._refine_window(rollout, lr, index, last=finished)
-        if overlap and index == 0 and not self.split_devices:
+        if overlap and index == 0:
             # Nothing competes with the first chunk: its latency is the wait
             # before playback starts.
             self._next_window = self._launch_window(state, 1)
-        if frames.size(2) != expected_frames:
-            raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
+        return frames[0]
+
+    def _split_rgb(self, state: StepRequestState, *, finished: bool) -> np.ndarray:
+        """Take the second GPU's frames and start its next chunk before this one is sent."""
+        if self._next_frames is None:
+            raise RuntimeError("Vidu S3 post_decode requires a denoised window")
+        # A failed chunk stays in place, so the session drains it.
+        rgb = self._refiner_lane.take(self._next_frames).numpy()
+        self._next_frames = None
+        if not finished:
+            self._next_frames = self._launch_frames(state, state.chunk_index + 1)
+        return rgb
+
+    def post_decode(self, state: StepRequestState, **_kwargs) -> DiffusionOutput:
+        rollout: _ViduS3Rollout = state.extra["vidu_s3"]
+        index = state.chunk_index
+        frame_start = rollout.emitted_frames
+        finished = index + 1 == state.total_chunks
+        expected_frames = self.peek_chunk_media(state).num_media_frames
         n = expected_frames if rollout.output_rank else 0
-        rgb = frames_to_host_rgb(frames[0, :, :n])
+        if self.split_devices:
+            rgb = self._split_rgb(state, finished=finished)
+            decoded = len(rgb)
+        else:
+            frames = self._refine_pending(state, finished=finished)
+            rgb = frames_to_host_rgb(frames[:, :n])
+            decoded = frames.size(1)
+        if decoded != expected_frames:
+            raise RuntimeError(f"Vidu S3 decoded {decoded} frames; expected {expected_frames}")
+        rollout.emitted_frames += expected_frames
         payload = {"video": rgb}
         metadata = {
             "video": {"fps": float(VIDEO_FPS)},

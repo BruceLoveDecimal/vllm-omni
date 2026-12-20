@@ -103,6 +103,12 @@ class ViduS3DenseBackbone(nn.Module):
             if isinstance(module, Int8Linear):
                 module.enable_fp8_linear()
 
+    def widen_int8_groups(self, group_size: int) -> None:
+        """Requantize every INT8 layer to groups of *group_size* columns on one Hopper GPU."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.widen_groups(group_size)
+
     def enable_sm90_int8(self) -> bool:
         """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on backbone ``Int8Linear`` layers."""
         from .kernels.int8_sm90 import prepare_sm90_module

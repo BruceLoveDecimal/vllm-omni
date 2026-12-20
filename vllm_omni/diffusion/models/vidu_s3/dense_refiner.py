@@ -17,6 +17,7 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.fused import refiner_affine_quantize
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
@@ -69,6 +70,21 @@ class ViduS3DenseRefiner(nn.Module):
         for module in self.modules():
             if isinstance(module, Int8Linear):
                 module.enable_fp8_linear()
+        if self.device.type == "cuda":
+            self._fuse_blocks()
+
+    def widen_int8_groups(self, group_size: int) -> None:
+        """Requantize every INT8 layer to groups of *group_size* columns on one Hopper GPU."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.widen_groups(group_size)
+        self._fuse_blocks()
+
+    def _fuse_blocks(self) -> None:
+        """Let fused kernels replace the operators around the products, with the same bits for INT8."""
+        for block in self.vidu_blocks:
+            layers = [module for module in block.modules() if isinstance(module, Int8Linear)]
+            block.fused = self.cp_group is None and bool(layers) and all(layer.takes_quantized for layer in layers)
 
     def enable_int8_autotune(self) -> None:
         """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
@@ -85,6 +101,7 @@ class ViduS3DenseRefiner(nn.Module):
         for module in self.modules():
             if isinstance(module, Int8Linear):
                 module.enable_sm90_int8()
+        self._fuse_blocks()
         return True
 
     def __init__(
@@ -240,8 +257,8 @@ class ViduS3DenseRefiner(nn.Module):
                     dtype=torch.float32,
                 ).to(frame.device)
                 frame.copy_(0.5 * frame + 0.5 * noise)
-            velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio))
-            new.sub_(0.5 * velocity[:, :, prefix:])
+            velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio), prefix)
+            new.sub_(0.5 * velocity[:, :, -new.shape[2] :])
         self.previous_lr = video[:, :, -1:].clone()
         self.dac_tail = None if dac is None else dac[..., -2:].clone()
         self.next_start = start + frames
@@ -281,32 +298,42 @@ class ViduS3DenseRefiner(nn.Module):
         selector: Tensor | int,
         video_rope: RotaryPhases,
         audio_rope: RotaryPhases | None,
+        skip: int = 0,
     ) -> Tensor:
-        """Run all refiner transformer blocks followed by the final projection."""
-        for block in self.vidu_blocks:
-            video, audio = block(video, audio, selector, video_rope, audio_rope)
-            yield_launch_turn()
-        return self.final_layer(video, selector)
+        """Run all refiner transformer blocks followed by the final projection.
 
-    def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions: Positions) -> Tensor:
+        The caller discards the first *skip* video tokens and the audio, so the
+        last block only reads them.
+        """
+        last = len(self.vidu_blocks) - 1
+        for index, block in enumerate(self.vidu_blocks):
+            video, audio = block(video, audio, selector, video_rope, audio_rope, skip if index == last else 0)
+            yield_launch_turn()
+        return self.final_layer(video, selector[skip:] if skip else selector)
+
+    def forward_with_positions(
+        self, state: Tensor, audio_ref: Tensor | None, positions: Positions, context_frames: int = 0
+    ) -> Tensor:
+        """Predict the velocity; fused blocks leave out the first *context_frames* frames."""
         batch, _, frames, height, width = state.shape
         selector, video_rope, audio_rope = positions
+        skipped = context_frames if self.vidu_blocks[-1].fused and batch == 1 else 0
         video = state.permute(2, 3, 4, 0, 1).flatten(0, 2).to(self.dtype)
         video = self.patch_embed(split_sequence(video, self.cp_group).transpose(0, 1))
         audio = None
         if self.task == "avatar":
             audio = audio_ref.permute(2, 0, 1).to(self.dtype)
             audio = self.a_embed(audio.transpose(0, 1))
-        if self.refiner_graph is not None:
-            velocity = self.refiner_graph(
-                video=video,
-                audio=audio,
-                selector=selector,
-                video_rope=video_rope,
-                audio_rope=audio_rope,
-            ).transpose(0, 1)
-        else:
-            velocity = self._forward_blocks(video, audio, selector, video_rope, audio_rope).transpose(0, 1)
+        blocks = self._forward_blocks if self.refiner_graph is None else self.refiner_graph
+        velocity = blocks(
+            video=video,
+            audio=audio,
+            selector=selector,
+            video_rope=video_rope,
+            audio_rope=audio_rope,
+            skip=skipped * height * width,
+        ).transpose(0, 1)
+        frames -= skipped
         velocity = gather_sequence(
             velocity,
             sequence_counts(frames * height * width, self.cp_group),
@@ -523,6 +550,47 @@ class RefinerAttention(nn.Module):
         a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
         return self.project_output(x_out, self.x_proj, video_counts), self.a_proj(a_local)
 
+    def forward_quantized(
+        self, video, audio, video_rope: RotaryPhases, audio_rope: RotaryPhases | None, skip: int = 0
+    ) -> tuple[Tensor, Tensor | None]:
+        """Attend from quantized rows, projecting both streams into one buffer.
+
+        *video* and *audio* are ``(quantized, scales)``. Q and K are rotated
+        into joint buffers and V is read in place, so nothing is concatenated.
+        With *skip*, only the video tokens after it are queried.
+        """
+        streams = [(video, self.x_qkv, self.q_layernorm, self.k_layernorm, video_rope)]
+        if audio is not None:
+            streams.append((audio, self.a_qkv, self.a_q_layernorm, self.a_k_layernorm, audio_rope))
+        counts = [len(quantized) for (quantized, _), *_ in streams]
+        total, hidden = sum(counts), self.heads * self.head_dim
+        device, dtype = video[0].device, torch.bfloat16
+        qkv = torch.empty((total, 3 * hidden), device=device, dtype=dtype)
+        q, k = (torch.empty((total, self.heads, self.head_dim), device=device, dtype=dtype) for _ in range(2))
+        start = 0
+        for (rows, projection, q_norm, k_norm, rope), count in zip(streams, counts):
+            span = slice(start, start + count)
+            heads = projection.forward_quantized(*rows, out=qkv[span]).view(count, self.heads, 3, self.head_dim)
+            for index, (norm, target) in enumerate(((q_norm, q), (k_norm, k))):
+                apply_rotary(
+                    heads[:, :, index],
+                    rope,
+                    norm_weight=norm.weight,
+                    apply_norm=True,
+                    intermediate_cast=False,
+                    output_dtype=dtype,
+                    out=target[span],
+                )
+            start += count
+        v = qkv.view(total, self.heads, 3, self.head_dim)[:, :, 2]
+        if skip:
+            return self.x_proj(self._attention(q[None, skip : counts[0]], k[None], v[None]).flatten(2)), None
+        attended = self._attention(q[None], k[None], v[None]).flatten(2)
+        if audio is None:
+            return self.x_proj(attended), None
+        x_out, a_out = attended.split(counts, dim=1)
+        return self.x_proj(x_out), self.a_proj(a_out)
+
 
 class RefinerAdaLN(nn.Module):
     """AdaLN with unshifted scales: the refiner adds one in FP32 when it precomputes them."""
@@ -537,6 +605,9 @@ class RefinerAdaLN(nn.Module):
 
 
 class RefinerBlock(nn.Module):
+    # Set on one rank when every product takes quantized rows: see ViduS3DenseRefiner._fuse_blocks.
+    fused: bool = False
+
     def __init__(
         self,
         hidden: int,
@@ -582,11 +653,13 @@ class RefinerBlock(nn.Module):
             self.register_buffer("a_modulation", values, persistent=False)
         self.x_adamod = self.a_adamod = None
 
-    def forward(self, video, audio, selector: Tensor | int, video_rope, audio_rope):
+    def forward(self, video, audio, selector: Tensor | int, video_rope, audio_rope, skip: int = 0):
         xs, xg, xms, xmg = self.x_modulation.unbind(1)
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
+        if self.fused and video.shape[0] == 1:
+            return self._forward_fused(video, audio, (xs, xg, xms, xmg), selector, video_rope, audio_rope, skip)
         video_input = refiner_affine(video, xs, selector=selector)
         audio_input = None
         if audio is not None:
@@ -603,6 +676,36 @@ class RefinerBlock(nn.Module):
             audio_update = self.a_mlp(audio_input)
             audio = refiner_affine(audio_update, amg, audio)
         return video, audio
+
+    def _forward_fused(self, video, audio, modulation, selector, video_rope, audio_rope, skip):
+        """The same block with each norm, scale, residual add and quantization in one kernel.
+
+        With *skip*, return only the video tokens after it and no audio.
+        """
+        xs, xg, xms, xmg = modulation
+        attention, mlp = self.self_attention, self.x_mlp
+        video, *video_rows = _quantize_for(attention.x_qkv, video, xs, selector=selector)
+        audio_rows = None
+        if audio is not None:
+            audio_scale, ag, ams, amg = self.a_modulation.unbind(0)
+            audio, *audio_rows = _quantize_for(attention.a_qkv, audio, audio_scale)
+        vx, ax = attention.forward_quantized(video_rows, audio_rows, video_rope, audio_rope, skip)
+        if skip:
+            video, audio, selector = video[:, skip:], None, selector[skip:]
+        video, *video_rows = _quantize_for(mlp.linear_fc1, vx, xms, gate=xg, residual=video, selector=selector)
+        update = mlp.linear_fc2(mlp.linear_fc1.forward_quantized(*video_rows), swiglu=True)
+        video = refiner_affine(update.view_as(video), xmg, video, selector=selector)
+        if audio is not None:
+            audio, *audio_rows = _quantize_for(self.a_mlp.linear_fc1, ax, ams, gate=ag, residual=audio)
+            update = self.a_mlp.linear_fc2(self.a_mlp.linear_fc1.forward_quantized(*audio_rows), swiglu=True)
+            audio = refiner_affine(update.view_as(audio), amg, audio)
+        return video, audio
+
+
+def _quantize_for(layer: Int8Linear, x: Tensor, scale: Tensor, **kwargs) -> tuple[Tensor, Tensor, Tensor]:
+    """``refiner_affine_quantize`` into the rows that *layer* multiplies."""
+    group_size = 0 if layer.quantizes_to_fp8 else layer.group_size
+    return refiner_affine_quantize(x, scale, group_size=group_size, **kwargs)
 
 
 class FinalLayer(nn.Module):
