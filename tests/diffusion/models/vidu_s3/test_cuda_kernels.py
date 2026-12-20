@@ -466,6 +466,86 @@ def test_avatar_backbone_cuda_graph_rolling_eviction_and_prompt_update():
     assert graphed.avatar_cond_graph.replays == 4
 
 
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("shape", [(7, 4096), (3, 1, 256), (5, 2, 320)])
+def test_norm_scale_matches_the_separate_operators_within_one_rounding_step(shape, with_residual):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import norm_scale
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+
+    generator = torch.Generator().manual_seed(11)
+    x, residual = ((torch.randn(shape, generator=generator) * 3).to("cuda", torch.bfloat16) for _ in range(2))
+    scale = torch.randn(shape[-1], generator=generator).to("cuda", torch.bfloat16)
+    product = RMSNorm(shape[-1], affine=False)(x) * scale
+    actual = norm_scale(x, scale, residual if with_residual else None)
+    expected = residual + product if with_residual else product
+    assert actual.dtype == torch.bfloat16 and actual.shape == x.shape
+    assert (actual != expected).float().mean() < 0.01
+    torch.testing.assert_close(actual, expected, rtol=2**-6, atol=2**-6)
+
+
+def _editing_backbone(quantized: bool):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone as dense
+    from vllm_omni.diffusion.models.vidu_s3.layers import CaptionEmbedding, RMSNorm
+
+    hidden, heads, channels, dtype = 256, 4, 16, torch.bfloat16
+    backbone = object.__new__(dense.ViduS3DenseBackbone)
+    torch.nn.Module.__init__(backbone)
+    backbone.device, backbone.dtype, backbone.task = torch.device("cuda", 0), dtype, "editing"
+    backbone.cp_group, backbone.num_heads = None, heads
+    backbone.timesteps, backbone.sink_chunks, backbone.window_chunks = (0.0, 0.75, 1.0), 1, 2
+    backbone.patch_embed = torch.nn.Sequential(
+        torch.nn.Linear(channels, hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype)
+    )
+    backbone.c_embed = CaptionEmbedding(32, hidden, 64, dtype=dtype, buffer_dtype=dtype)
+    backbone.vidu_blocks = torch.nn.ModuleList()
+    for last in (False, True):
+        block = dense.DenseBlock(hidden, heads, 512, avatar=False, last=last, quantized=quantized, dtype=dtype)
+        block.register_buffer("x_modulation", torch.empty(3, 4, hidden, dtype=dtype))
+        block.register_buffer("c_modulation", torch.empty(4, hidden, dtype=dtype))
+        backbone.vidu_blocks.append(block)
+    backbone.final_layer = dense.FinalLayer(hidden, channels, dtype=dtype)
+    backbone.final_layer.register_buffer("scale", torch.empty(3, hidden, dtype=dtype))
+    backbone.final_layer.adaln_modulation = None
+    _fill(backbone, torch.Generator().manual_seed(5))
+    backbone.to("cuda").eval()
+    backbone.reset()
+    return backbone
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_editing_backbone_cuda_graph_matches_eager_across_sessions(quantized: bool, concurrent: bool):
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3EditingBackboneRequest
+
+    eager, graphed = _editing_backbone(quantized), _editing_backbone(quantized)
+    graphed.enable_editing_graph(concurrent=concurrent)
+    generator = torch.Generator().manual_seed(7)
+    # The second session changes only the prompt's content, the third its length.
+    for session, words in enumerate((11, 11, 5)):
+        source = torch.randn((1, 16, 8, 2, 4), generator=generator).to("cuda", torch.bfloat16)
+        reference = torch.randn((1, 16, 1, 2, 2), generator=generator).to("cuda", torch.bfloat16)
+        prompt = torch.randn((1, words, 32), generator=generator).to("cuda", torch.bfloat16)
+        for chunk in range(8):
+            request = ViduS3EditingBackboneRequest(
+                source_latent=source,
+                reference_latents=(reference,),
+                seed=session,
+                mode="decode" if chunk else "prefill",
+                prompt=prompt,
+                prompt_mask=None,
+            )
+            assert torch.equal(graphed.infer(request), eager.infer(request)), (session, chunk)
+            for left, right in zip(graphed.editing_cache, eager.editing_cache, strict=True):
+                for kv, expected in zip(left, right, strict=True):
+                    assert torch.equal(kv.key, expected.key) and torch.equal(kv.value, expected.value)
+        graphed.reset()
+        eager.reset()
+    graph = graphed.editing_graph
+    assert graph.enabled and graph.eager_calls == 0
+    assert (graph.captures, graph.replays) == (2, 15)
+
+
 @torch.inference_mode()
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("task", ["avatar", "editing"])

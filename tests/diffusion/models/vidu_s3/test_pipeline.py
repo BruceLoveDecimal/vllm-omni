@@ -1478,6 +1478,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
+    pipe.overlap_chunks = False
 
     seen: list[object] = []
 
@@ -1756,7 +1757,8 @@ def test_avatar_cuda_graph_pipeline_flags(tmp_path, monkeypatch):
         def __init__(self, **_kwargs):
             events.append("init")
 
-        def enable_avatar_graph(self):
+        def enable_avatar_graph(self, *, concurrent):
+            assert not concurrent
             events.append("avatar_graph")
 
     fake_group = SimpleNamespace(world_size=1, device_group=None)
@@ -2049,7 +2051,8 @@ def test_refiner_graph_pipeline_flags_and_residency(tmp_path, monkeypatch):
         def __init__(self, **_kwargs):
             events.append("init")
 
-        def enable_refiner_graph(self):
+        def enable_refiner_graph(self, *, concurrent):
+            assert not concurrent
             events.append("refiner_graph")
 
     fake_group = SimpleNamespace(world_size=1, device_group=None)

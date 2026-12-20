@@ -17,6 +17,7 @@ from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.fused import norm_scale
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
 from .layers import (
@@ -53,8 +54,22 @@ class ViduS3DenseBackbone(nn.Module):
     avatar_graph: GraphedForward | None = None
     avatar_cond_graph: GraphedForward | None = None
     _active_prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
+    editing_graph: GraphedForward | None = None
+    _editing_kv: tuple[PreparedEditingKV, ...] = ()
 
-    def enable_avatar_graph(self) -> None:
+    def enable_editing_graph(self, *, concurrent: bool = False) -> None:
+        """Replay a whole Editing chunk as one CUDA graph once the KV window is full."""
+        graph_cls = current_omni_platform.get_graphed_forward_cls()
+        self.editing_graph = graph_cls(
+            self._editing_denoise_graphed,
+            device=self.device,
+            max_entries=4,
+            group=self.cp_group,
+            name="vidu-s3-editing",
+            concurrent=concurrent,
+        )
+
+    def enable_avatar_graph(self, *, concurrent: bool = False) -> None:
         """Enable reusable static KV buffers and CUDA-graph capture for Avatar decode."""
         graph_cls = current_omni_platform.get_graphed_forward_cls()
         window_chunks = getattr(self, "window_chunks", 6)
@@ -66,6 +81,7 @@ class ViduS3DenseBackbone(nn.Module):
             max_entries=max(24, step_entries),
             group=self.cp_group,
             name="vidu-s3-avatar",
+            concurrent=concurrent,
         )
         self.avatar_cond_graph = graph_cls(
             self._prepare_audio_conditions_graphed,
@@ -73,7 +89,13 @@ class ViduS3DenseBackbone(nn.Module):
             max_entries=max(8, window_chunks + 2),
             group=self.cp_group,
             name="vidu-s3-avatar-cond",
+            concurrent=concurrent,
         )
+
+    def enable_fused_norm(self) -> None:
+        """Run each block's norm, scale and residual add as one kernel."""
+        for block in self.vidu_blocks:
+            block.fused_norm = True
 
     def enable_fp8_linear(self) -> None:
         """Convert every quantized ``Int8Linear`` layer in the backbone to per-channel W8A8 FP8."""
@@ -555,7 +577,11 @@ class ViduS3DenseBackbone(nn.Module):
             device="cpu",
             dtype=torch.float32,
         ).to(self.device)
-        video, current = self.editing_denoise(video, source, pos, cache, cache_sink=chunk < self.sink_chunks)
+        window_full = len(cache) == self.sink_chunks + self.window_chunks
+        if self.editing_graph is not None and self.editing_graph.enabled and window_full:
+            video, current = self._replay_editing_denoise(video, source, pos, cache)
+        else:
+            video, current = self.editing_denoise(video, source, pos, cache, cache_sink=chunk < self.sink_chunks)
         if paged is None:
             cache = (*cache, current)
             if len(cache) > self.sink_chunks + self.window_chunks:
@@ -767,10 +793,10 @@ class ViduS3DenseBackbone(nn.Module):
             source = self.patch_embed(split_sequence(source, self.cp_group))
         saved, saved_source = [], []
         for i, block in enumerate(self.vidu_blocks):
-            conditions, history = (
-                self.static_conditions[i],
-                [part[i] for part in cache],
-            )
+            conditions = self.static_conditions[i]
+            # A graphed chunk passes one prepared buffer per block instead of the chunks' KV.
+            prepared = cache[i] if cache and isinstance(cache[0], PreparedEditingKV) else None
+            history = [part[i] for part in cache] if prepared is None else prepared
             video, source, video_kv, block_source_kv = block(
                 block.forward_editing,
                 video,
@@ -811,7 +837,57 @@ class ViduS3DenseBackbone(nn.Module):
             video = video + velocity * (s - t)
         return video, current
 
+    def _prepare_editing_kv(self, cache: Sequence[list[KV]], pos: EditingPositions, tokens: int) -> None:
+        """Lay out [sink | window | reference | caption | current | source] in buffers the graph reads."""
+        first = self.static_conditions[0]
+        sink = sum(len(part[0].key) for part in cache[: pos.sink_chunks])
+        history = sum(len(part[0].key) for part in cache)
+        prefix = history + len(first.reference.key) + len(first.caption.key)
+        shape = (prefix + 2 * tokens, *first.caption.key.shape[1:])
+        if not self._editing_kv or self._editing_kv[0].key.shape != shape:
+            # The graph of the previous shape reads the buffers replaced here.
+            self.editing_graph.clear()
+            self._editing_kv = tuple(
+                PreparedEditingKV(first.caption.key.new_empty(shape), first.caption.value.new_empty(shape), prefix)
+                for _ in self.vidu_blocks
+            )
+            self._editing_kv_owner = None
+        for i, (key, value, _) in enumerate(self._editing_kv):
+            window = cache[pos.sink_chunks :]
+            torch.cat([part[i].value for part in window], out=value[sink:history])
+            apply_rotary(torch.cat([part[i].key for part in window]), pos.window_video, out=key[sink:history])
+            if self._editing_kv_owner is self.static_conditions:
+                continue
+            # The sink and the conditions stay fixed for the rest of the session.
+            conditions = self.static_conditions[i]
+            torch.cat([part[i].key for part in cache[: pos.sink_chunks]], out=key[:sink])
+            torch.cat([part[i].value for part in cache[: pos.sink_chunks]], out=value[:sink])
+            torch.cat((conditions.reference.key, conditions.caption.key), out=key[history:prefix])
+            torch.cat((conditions.reference.value, conditions.caption.value), out=value[history:prefix])
+        self._editing_kv_owner = self.static_conditions
+
+    def _replay_editing_denoise(
+        self, video: Tensor, source: Tensor, pos: EditingPositions, cache: Sequence[list[KV]]
+    ) -> tuple[Tensor, list[KV]]:
+        self._prepare_editing_kv(cache, pos, len(video))
+        video, keys, values = self.editing_graph(
+            video=video,
+            source=source,
+            video_rope=pos.video,
+            source_segment=pos.source_segment,
+            keep_alive=self._editing_kv,
+        )
+        return video, [KV(key, value) for key, value in zip(keys.unbind(), values.unbind(), strict=True)]
+
+    def _editing_denoise_graphed(
+        self, *, video: Tensor, source: Tensor, video_rope: RotaryPhases, source_segment: RotaryPhases
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        pos = EditingPositions(video_rope, video_rope, source_segment, self.sink_chunks)
+        video, current = self.editing_denoise(video, source, pos, self._editing_kv, cache_sink=False)
+        return video, torch.stack([kv.key for kv in current]), torch.stack([kv.value for kv in current])
+
     def reset(self) -> None:
+        self._editing_kv_owner = None
         self.cache: tuple[ChunkKV, ...] = ()
         self.editing_cache: tuple[list[KV], ...] = ()
         self.static_conditions: tuple[EditingConditions, ...] = ()
@@ -887,6 +963,12 @@ class PreparedAvatarKV(NamedTuple):
     value: Tensor
     current_start: int
     current_len: int
+
+
+class PreparedEditingKV(NamedTuple):
+    key: Tensor
+    value: Tensor
+    current_start: int
 
 
 class EditingConditions(NamedTuple):
@@ -1196,7 +1278,7 @@ class DenseAttention(nn.Module):
         target,
         source,
         conditions: EditingConditions | None,
-        history: list[KV],
+        history: list[KV] | PreparedEditingKV,
         pos: EditingPositions,
         *,
         cache_sink: bool,
@@ -1229,10 +1311,20 @@ class DenseAttention(nn.Module):
         else:
             nk, nv = source_kv
 
-        keys, values = history_parts(history, pos)
-        keys.extend((conditions.reference.key, conditions.caption.key, xk, nk))
-        values.extend((conditions.reference.value, conditions.caption.value, xv, nv))
-        out = self.attend(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        if isinstance(history, PreparedEditingKV):
+            key, value, start = history
+            end = start + len(xk)
+            key[start:end].copy_(xk)
+            value[start:end].copy_(xv)
+            if source_kv is None:
+                key[end:].copy_(nk)
+                value[end:].copy_(nv)
+        else:
+            keys, values = history_parts(history, pos)
+            keys.extend((conditions.reference.key, conditions.caption.key, xk, nk))
+            values.extend((conditions.reference.value, conditions.caption.value, xv, nv))
+            key, value = torch.cat(keys), torch.cat(values)
+        out = self.attend(xq[None], key[None], value[None])[0]
         target_out = self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1))
         source_out = None
         if source_kv is None:
@@ -1244,6 +1336,15 @@ class DenseAttention(nn.Module):
 
 
 class DenseBlock(ViduS3BackboneBlock):
+    fused_norm: bool = False
+
+    def modulate(self, x: Tensor, scale: Tensor, residual: Tensor | None = None) -> Tensor:
+        """Return ``norm(x) * scale``, added to *residual* when one is given."""
+        if self.fused_norm:
+            return norm_scale(x, scale, residual)
+        scaled = self.norm(x) * scale
+        return scaled if residual is None else residual + scaled
+
     def __init__(
         self,
         hidden: int,
@@ -1360,7 +1461,7 @@ class DenseBlock(ViduS3BackboneBlock):
         """Advance the replicated audio stream by one block against static caption and history KV."""
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
         ax, ak, av, raw_k = self.self_attention.prepare_audio_conditions(
-            self.norm(audio) * audio_attn_scale,
+            self.modulate(audio, audio_attn_scale),
             ck,
             cv,
             hk,
@@ -1368,8 +1469,8 @@ class DenseBlock(ViduS3BackboneBlock):
             audio_rope,
             history_rope,
         )
-        audio = audio + self.norm(ax) * ag
-        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
+        audio = self.modulate(ax, ag, audio)
+        audio = self.modulate(self.a_mlp(self.modulate(audio, ams)), amg, audio)
         return audio, ak, av, raw_k
 
     def forward_avatar(
@@ -1386,7 +1487,7 @@ class DenseBlock(ViduS3BackboneBlock):
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
         attended, kv = self.self_attention(
-            self.norm(video) * scale,
+            self.modulate(video, scale),
             conditions,
             history,
             video_rope,
@@ -1394,8 +1495,8 @@ class DenseBlock(ViduS3BackboneBlock):
             prepared_kv=prepared_kv,
             write=write,
         )
-        video = video + self.norm(attended) * gate
-        video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
+        video = self.modulate(attended, gate, video)
+        video = self.modulate(self.x_mlp(self.modulate(video, mlp_scale)), mlp_gate, video)
         return video, kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
@@ -1429,7 +1530,7 @@ class DenseBlock(ViduS3BackboneBlock):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         if source_kv is not None:
             vx, _, video_kv, _ = self.self_attention.forward_editing(
-                self.norm(target) * xs,
+                self.modulate(target, xs),
                 None,
                 conditions,
                 history,
@@ -1437,24 +1538,24 @@ class DenseBlock(ViduS3BackboneBlock):
                 cache_sink=cache_sink,
                 source_kv=source_kv,
             )
-            target = target + self.norm(vx) * xg
-            target = target + self.norm(self.x_mlp(self.norm(target) * xms)) * xmg
+            target = self.modulate(vx, xg, target)
+            target = self.modulate(self.x_mlp(self.modulate(target, xms)), xmg, target)
             return target, None, video_kv, source_kv
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
         vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
-            self.norm(target) * xs,
-            self.norm(source) * ns,
+            self.modulate(target, xs),
+            self.modulate(source, ns),
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
         )
-        target = target + self.norm(vx) * xg
-        source = source + self.norm(nx) * ng
-        target_in, source_in = self.norm(target) * xms, self.norm(source) * nms
+        target = self.modulate(vx, xg, target)
+        source = self.modulate(nx, ng, source)
+        target_in, source_in = self.modulate(target, xms), self.modulate(source, nms)
         target_out, source_out = self.x_mlp(torch.cat((target_in, source_in))).split((len(target), len(source)))
-        target = target + self.norm(target_out) * xmg
-        source = source + self.norm(source_out) * nmg
+        target = self.modulate(target_out, xmg, target)
+        source = self.modulate(source_out, nmg, source)
         return target, source, video_kv, source_kv
 
 

@@ -43,3 +43,46 @@ def swiglu(x: Tensor) -> Tensor:
                 flat, out, rows * width, width, 1024, num_warps=4, enable_fp_fusion=False
             )
     return out.reshape(*x.shape[:-1], width)
+
+
+@triton.jit
+def _norm_scale(X, SCALE, RESIDUAL, OUT, WIDTH: tl.constexpr, HAS_RESIDUAL: tl.constexpr, BLOCK: tl.constexpr):
+    dtype = OUT.dtype.element_ty
+    start = tl.program_id(0).to(tl.int64) * WIDTH
+    columns = tl.arange(0, BLOCK)
+    valid = columns < WIDTH
+    x = tl.load(X + start + columns, valid, other=0).to(tl.float32)
+    inverse = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / WIDTH) + 1.0e-6)
+    normed = (x * inverse).to(dtype).to(tl.float32)
+    out = (normed * tl.load(SCALE + columns, valid, other=0).to(tl.float32)).to(dtype)
+    if HAS_RESIDUAL:
+        residual = tl.load(RESIDUAL + start + columns, valid, other=0).to(tl.float32)
+        out = (residual + out.to(tl.float32)).to(dtype)
+    tl.store(OUT + start + columns, out, valid)
+
+
+def norm_scale(x: Tensor, scale: Tensor, residual: Tensor | None = None) -> Tensor:
+    """Return ``residual + rms_norm(x) * scale`` in one launch.
+
+    Every intermediate is rounded to ``x``'s dtype, as separate torch operators
+    would. The mean square is summed in another order, so an element can differ
+    from them by one rounding step.
+    """
+    width = x.shape[-1]
+    rows = x.numel() // width
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    if rows:
+        with current_omni_platform.device(x.device):
+            _norm_scale[(rows,)](
+                x,
+                scale.contiguous(),
+                x if residual is None else residual.contiguous(),
+                out,
+                WIDTH=width,
+                HAS_RESIDUAL=residual is not None,
+                BLOCK=triton.next_power_of_2(width),
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    return out

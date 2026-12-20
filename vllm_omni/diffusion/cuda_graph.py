@@ -32,6 +32,7 @@ group when one is given) and the caller falls back to eager execution.
 from __future__ import annotations
 
 import dataclasses
+import threading
 import traceback
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
@@ -157,6 +158,10 @@ def _sync_debug_mode(mode: str) -> Iterator[None]:
         torch.cuda.set_sync_debug_mode(previous)
 
 
+# PyTorch supports one capture at a time in a process.
+_CAPTURE_LOCK = threading.RLock()
+
+
 class GraphedForward:
     """Capture-and-replay wrapper around a keyword-only callable or ``nn.Module`` forward.
 
@@ -182,6 +187,7 @@ class GraphedForward:
         name: str = "taomate_h3",
         enabled: bool = True,
         capture_context: Callable[[], AbstractContextManager] | None = None,
+        concurrent: bool = False,
     ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
@@ -196,7 +202,11 @@ class GraphedForward:
         self.enabled = bool(enabled) and self._graphs_supported()
         self._entries: OrderedDict[Any, _Entry] = OrderedDict()
         self._pool: Any = None
-        self._probe_pending = self._sync_probe
+        # Another host thread may launch on another device during a capture. The
+        # probe's sync debug mode is process-wide and would reach that thread.
+        self.concurrent = concurrent
+        self._capture_stream: torch.cuda.Stream | None = None
+        self._probe_pending = self._sync_probe and not concurrent
         self._pinned_overflow_warned = False
         self.captures = 0
         self.replays = 0
@@ -229,7 +239,8 @@ class GraphedForward:
         key = (kwargs_signature(variant), kwargs_signature(kwargs))
         entry = self._entries.get(key)
         if entry is None:
-            entry = self._capture(key, kwargs, keep_alive, variant, pin=pin)
+            with _CAPTURE_LOCK:
+                entry = self._capture(key, kwargs, keep_alive, variant, pin=pin)
             if entry is None:
                 self.eager_calls += 1
                 return self.module(**kwargs)
@@ -343,7 +354,13 @@ class GraphedForward:
     def _capture_graph(self, body: Callable[[], Any]) -> tuple[Any, Any]:
         """Capture ``body`` into a graph; return the graph and the outputs it writes."""
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool):
+        options: dict[str, Any] = {}
+        if self.concurrent:
+            # PyTorch's shared capture stream belongs to the first device that captured.
+            if self._capture_stream is None:
+                self._capture_stream = torch.cuda.Stream(device=self.device)
+            options = {"stream": self._capture_stream, "capture_error_mode": "thread_local"}
+        with torch.cuda.graph(graph, pool=self._pool, **options):
             outputs = body()
         if self._pool is None:
             self._pool = graph.pool()
