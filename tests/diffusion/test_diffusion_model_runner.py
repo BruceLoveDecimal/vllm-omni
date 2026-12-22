@@ -2106,3 +2106,29 @@ def test_preparation_failure_recomputes_layout_for_surviving_request():
     )
     assert previous.plan.chunk_size == 4
     assert actual.plan.chunk_size == 12 and actual.plan.num_chunks == 1
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_default_ir_op_priority_holds_on_another_thread_across_a_forward_context(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm.config import CompilationConfig, DeviceConfig, VllmConfig
+    from vllm.ir.op import IrOp
+
+    from vllm_omni.diffusion.forward_context import set_forward_context
+
+    op = IrOp.registry["rotary_embedding"]
+    monkeypatch.setattr(op, "_priority_impls", [])
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"), compilation_config=CompilationConfig())
+    priorities = vllm_config.kernel_config.ir_op_priority
+    monkeypatch.setattr(priorities, "_iter_op_priorities", lambda: iter([(op, ["native"])]))
+
+    priorities.set_default()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        before = executor.submit(op.get_priority).result(timeout=5)
+        with set_forward_context(vllm_config=vllm_config):
+            inside = executor.submit(op.get_priority).result(timeout=5)
+        after = executor.submit(op.get_priority).result(timeout=5)
+
+    assert before == inside == after == ["native"]
