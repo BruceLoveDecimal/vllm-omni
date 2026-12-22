@@ -85,6 +85,8 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         default_attention_backends=((None, "TORCH_SDPA"),),
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=2,
     ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),

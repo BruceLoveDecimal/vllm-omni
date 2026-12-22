@@ -49,7 +49,9 @@ from PIL import Image
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
+from vllm_omni.diffusion.models.vidu_s3.rollout import UNIT_CONDITION_KEY, UNIT_PREPARED_KEY, VIDEO_FPS
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
@@ -61,6 +63,7 @@ from vllm_omni.entrypoints.openai.stage_params import (
 )
 from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
+from vllm_omni.entrypoints.openai.video.vidu_s3_ingress import ViduS3UnitIngress, ViduS3UnitSpec
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
@@ -84,7 +87,9 @@ _DEFAULT_STALL_TIMEOUT = 60.0
 _DEFAULT_START_TIMEOUT = 10.0
 _CONTROL_POLL_INTERVAL = 1.0
 _MAX_START_MESSAGE_SIZE = 4 * 1024 * 1024
+_MAX_UNIT_START_MESSAGE_SIZE = 16 * 1024 * 1024
 _MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
+_MAX_UNIT_CONTROL_MESSAGE_SIZE = 16 * 1024 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
@@ -116,6 +121,7 @@ class OmniStreamingVideoOutputHandler:
         *,
         allowed_local_media_path: str = "",
         proxy_spec: ProxyStreamSpec | None = None,
+        vidu_s3_spec: ViduS3UnitSpec | None = None,
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
@@ -123,6 +129,7 @@ class OmniStreamingVideoOutputHandler:
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
         self._proxy_spec = proxy_spec
+        self._vidu_s3_spec = vidu_s3_spec
         self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
@@ -217,6 +224,7 @@ class OmniStreamingVideoOutputHandler:
             request, output_format = start
             pacing = request.streaming_pacing
             proxy = None
+            vidu_s3: ViduS3UnitIngress | None = None
             if self._proxy_spec is not None:
                 try:
                     proxy = ProxyIngress(self._proxy_spec.for_session(request.extra_params))
@@ -244,6 +252,35 @@ class OmniStreamingVideoOutputHandler:
                         return
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
+            stream_mode = (request.extra_params or {}).get("stream_mode")
+            if stream_mode == "unit":
+                if self._vidu_s3_spec is None:
+                    await self._send_error(transport, "stream_mode='unit' requires a realtime Vidu S3 deployment")
+                    return
+                try:
+                    vidu_s3 = ViduS3UnitIngress.from_start_request(
+                        self._vidu_s3_spec,
+                        request_id=request_id,
+                        request=request,
+                        resolve_local_path=self._resolve_local_media_path
+                        if self._local_media_root is not None
+                        else None,
+                    )
+                except ValueError as exc:
+                    await self._send_error(transport, str(exc))
+                    return
+                video_params = request.resolve_video_params()
+                start_error = vidu_s3.validate_start(
+                    num_frames=video_params.num_frames,
+                    fps=video_params.fps,
+                    streaming_buffer_seconds=request.streaming_buffer_seconds,
+                )
+                if start_error is not None:
+                    await self._send_error(transport, start_error)
+                    return
+            elif stream_mode is not None:
+                await self._send_error(transport, f"Unsupported stream_mode: {stream_mode!r}")
+                return
             progress = _SessionProgress()
             await asyncio.wait_for(
                 self._send_json(
@@ -254,6 +291,7 @@ class OmniStreamingVideoOutputHandler:
                         "format": output_format,
                         "config": self._public_start_config(request),
                         **({"proxy": proxy.start_metadata()} if proxy is not None else {}),
+                        **({"vidu_s3": vidu_s3.start_metadata()} if vidu_s3 is not None else {}),
                     },
                     send_lock,
                 ),
@@ -276,6 +314,7 @@ class OmniStreamingVideoOutputHandler:
                     interaction_event_ids=interaction_event_ids,
                     track_playback=request.streaming_buffer_seconds is not None,
                     proxy=proxy,
+                    vidu_s3=vidu_s3,
                 )
             )
             control_task = asyncio.create_task(
@@ -291,12 +330,23 @@ class OmniStreamingVideoOutputHandler:
                     stop_received_at=stop_received_at,
                     response_queue=response_queue,
                     proxy=proxy,
+                    vidu_s3=vidu_s3,
                 )
             )
             if proxy is not None:
                 await proxy.wait_for_bootstrap(stop_event, self._stall_timeout)
+            if vidu_s3 is not None:
+                await vidu_s3.wait_for_bootstrap(stop_event, self._stall_timeout)
             stream = self._stream_video_bytes(
-                request, request_id, output_format, progress, stop_event=stop_event, proxy=proxy
+                request,
+                request_id,
+                output_format,
+                progress,
+                stop_event=stop_event,
+                proxy=proxy,
+                vidu_s3=vidu_s3,
+                interaction_queue=interaction_queue,
+                response_queue=response_queue,
             )
             async with aclosing(stream) as chunks:
                 async for chunk, metadata in chunks:
@@ -499,7 +549,8 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(websocket, "Timeout waiting for session.start")
             return None
 
-        if len(raw) > _MAX_START_MESSAGE_SIZE:
+        max_start_size = _MAX_UNIT_START_MESSAGE_SIZE if self._vidu_s3_spec is not None else _MAX_START_MESSAGE_SIZE
+        if len(raw) > max_start_size:
             await self._send_error(websocket, "session.start message too large")
             return None
 
@@ -588,7 +639,11 @@ class OmniStreamingVideoOutputHandler:
 
     @staticmethod
     def _coerce_request_data(msg: dict[str, Any]) -> dict[str, Any]:
-        request_data = {k: v for k, v in msg.items() if k not in {"type", "format", "sampling_params"}}
+        request_data = {k: v for k, v in msg.items() if k not in {"type", "format", "sampling_params", "stream_mode"}}
+        if "stream_mode" in msg:
+            extra_params = dict(request_data.get("extra_params") or {})
+            extra_params["stream_mode"] = msg["stream_mode"]
+            request_data["extra_params"] = extra_params
         sampling_params = msg.get("sampling_params")
         if isinstance(sampling_params, dict):
             extra_params = dict(request_data.get("extra_params") or {})
@@ -651,7 +706,9 @@ class OmniStreamingVideoOutputHandler:
         stop_received_at: list[float],
         response_queue: asyncio.Queue[dict[str, Any]],
         proxy: ProxyIngress | None = None,
+        vidu_s3: ViduS3UnitIngress | None = None,
     ) -> None:
+        max_control_size = _MAX_UNIT_CONTROL_MESSAGE_SIZE if vidu_s3 is not None else _MAX_CONTROL_MESSAGE_SIZE
         try:
             while not stop_event.is_set():
                 if progress.stalled_for(self._stall_timeout):
@@ -678,7 +735,7 @@ class OmniStreamingVideoOutputHandler:
                 if raw is None:
                     continue
 
-                if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
+                if len(raw) > max_control_size:
                     await self._send_error(
                         websocket, "control message too large", send_lock=send_lock, response_queue=response_queue
                     )
@@ -736,6 +793,92 @@ class OmniStreamingVideoOutputHandler:
                         response_queue=response_queue,
                     )
                     continue
+                if vidu_s3 is not None:
+                    if msg_type == "session.unit.append":
+                        binary_payload: bytes | None = None
+                        if msg.get("binary") is True:
+                            try:
+                                binary_payload = await asyncio.wait_for(
+                                    websocket.receive_bytes(), timeout=self._start_timeout
+                                )
+                            except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
+                                stop_event.set()
+                                await self._abort_request(request_id)
+                                return
+                        try:
+                            interactions, ack = vidu_s3.receive_append(msg, binary_payload=binary_payload)
+                        except (ValueError, OverflowError) as exc:
+                            await self._send_error(
+                                websocket, str(exc), send_lock=send_lock, response_queue=response_queue
+                            )
+                            continue
+                        for item in interactions:
+                            interaction_queue.put_nowait(item)
+                        response_queue.put_nowait(ack)
+                        progress.touch()
+                        continue
+                    if msg_type in ("session.condition.update", "session.kv.reset"):
+                        try:
+                            interaction, ack = vidu_s3.receive_condition_update(
+                                msg,
+                                force_reset_kv=(msg_type == "session.kv.reset"),
+                                resolve_local_path=self._resolve_local_media_path
+                                if self._local_media_root is not None
+                                else None,
+                            )
+                        except (ValueError, OverflowError) as exc:
+                            await self._send_error(
+                                websocket, str(exc), send_lock=send_lock, response_queue=response_queue
+                            )
+                            continue
+                        if interaction is not None:
+                            interaction_queue.put_nowait(interaction)
+                        response_queue.put_nowait(ack)
+                        progress.touch()
+                        continue
+                    if msg_type == "session.unit.clear":
+                        response_queue.put_nowait(vidu_s3.receive_clear(msg))
+                        progress.touch()
+                        continue
+                    if msg_type == "session.interaction":
+                        raw_interaction = msg.get("interaction")
+                        raw_event = raw_interaction.get("event") if isinstance(raw_interaction, dict) else None
+                        if not isinstance(raw_interaction, dict) or not isinstance(raw_event, dict):
+                            await self._send_error(
+                                websocket,
+                                "session.interaction requires an interaction.event object",
+                                send_lock=send_lock,
+                                response_queue=response_queue,
+                            )
+                            continue
+                        update_msg = dict(raw_event)
+                        if "event_id" in raw_interaction:
+                            update_msg["event_id"] = raw_interaction["event_id"]
+                        try:
+                            interaction, ack = vidu_s3.receive_condition_update(
+                                update_msg,
+                                resolve_local_path=self._resolve_local_media_path
+                                if self._local_media_root is not None
+                                else None,
+                            )
+                        except (ValueError, OverflowError) as exc:
+                            await self._send_error(
+                                websocket, str(exc), send_lock=send_lock, response_queue=response_queue
+                            )
+                            continue
+                        if interaction is not None:
+                            interaction_queue.put_nowait(interaction)
+                        response_queue.put_nowait(ack)
+                        progress.touch()
+                        continue
+                    if msg_type == "session.playback":
+                        await self._send_error(
+                            websocket,
+                            "Vidu S3 unit sessions are input-driven and do not support session.playback",
+                            send_lock=send_lock,
+                            response_queue=response_queue,
+                        )
+                        continue
                 if msg_type == "session.playback":
                     position = msg.get("position_seconds")
                     try:
@@ -805,6 +948,7 @@ class OmniStreamingVideoOutputHandler:
         interaction_event_ids: set[str],
         track_playback: bool,
         proxy: ProxyIngress | None = None,
+        vidu_s3: ViduS3UnitIngress | None = None,
     ) -> None:
         """Deliver accepted interactions in ingress order without blocking the reader."""
 
@@ -833,6 +977,8 @@ class OmniStreamingVideoOutputHandler:
                     try:
                         if proxy is not None:
                             await proxy.engine_ready.wait()
+                        if vidu_s3 is not None:
+                            await vidu_s3.engine_ready.wait()
                         if track_playback:
                             await self._engine_client.submit_interaction_async(
                                 request_id,
@@ -1129,15 +1275,23 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         *,
         proxy: ProxyIngress | None = None,
+        vidu_s3: ViduS3UnitIngress | None = None,
+        interaction_queue: asyncio.Queue[OmniInteractionPrompt] | None = None,
+        response_queue: asyncio.Queue[dict[str, Any]] | None = None,
         stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
+        skip_image_reference = vidu_s3 is not None
         if stop_event is None:
-            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(
+                request, skip_image_reference=skip_image_reference
+            )
         else:
             if stop_event.is_set():
                 return
-            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
+            prep_task = asyncio.create_task(
+                self._build_prompt_and_sampling_params(request, skip_image_reference=skip_image_reference)
+            )
             stop_task = asyncio.create_task(stop_event.wait())
             try:
                 done, _ = await asyncio.wait({prep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -1154,6 +1308,14 @@ class OmniStreamingVideoOutputHandler:
             prompt["multi_modal_data"] = {**media, **proxy.bootstrap_media()}
             gen_params.fps = gen_params.frame_rate = proxy.spec.fps
             vp.fps = proxy.spec.fps
+        if vidu_s3 is not None:
+            media = prompt.get("multi_modal_data") or {}
+            prompt["prompt"] = vidu_s3.prompt
+            prompt["multi_modal_data"] = {**media, **vidu_s3.opening_media()}
+            gen_params.emit_request_lifecycle = True
+            gen_params.num_frames = None
+            gen_params.fps = gen_params.frame_rate = VIDEO_FPS
+            vp.fps = VIDEO_FPS
         video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
         if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
             video_codec_options = request.extra_params["video_codec_options"]
@@ -1186,6 +1348,20 @@ class OmniStreamingVideoOutputHandler:
                     raise RuntimeError(str(result.error))
                 if proxy is not None:
                     proxy.engine_ready.set()
+                if vidu_s3 is not None:
+                    vidu_s3.engine_ready.set()
+                    if is_diffusion_request_started_output(result):
+                        continue
+                    custom_output = getattr(result, "custom_output", None)
+                    if isinstance(custom_output, dict) and custom_output.get(UNIT_PREPARED_KEY):
+                        condition = custom_output.get(UNIT_CONDITION_KEY)
+                        if isinstance(condition, dict):
+                            switch_interaction, ready_event = vidu_s3.on_condition_result(condition)
+                            if switch_interaction is not None and interaction_queue is not None:
+                                await interaction_queue.put(switch_interaction)
+                            if response_queue is not None:
+                                await response_queue.put(ready_event)
+                        continue
                 encoded_chunks = await loop.run_in_executor(
                     executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
                 )
@@ -1249,6 +1425,8 @@ class OmniStreamingVideoOutputHandler:
     async def _build_prompt_and_sampling_params(
         self,
         request: VideoGenerationRequest,
+        *,
+        skip_image_reference: bool = False,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
         """Build text-only diffusion inputs for the streaming endpoint."""
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
@@ -1261,9 +1439,12 @@ class OmniStreamingVideoOutputHandler:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
         vp = request.resolve_video_params()
-        input_image = await self._decode_image_reference(request, max_images=self._validate_reference_limits(request))
-        if input_image is not None:
-            prompt["multi_modal_data"] = {"image": input_image}
+        if not skip_image_reference:
+            input_image = await self._decode_image_reference(
+                request, max_images=self._validate_reference_limits(request)
+            )
+            if input_image is not None:
+                prompt["multi_modal_data"] = {"image": input_image}
 
         if vp.width is not None and vp.height is not None:
             gen_params.width = vp.width
@@ -1521,7 +1702,15 @@ class OmniStreamingVideoOutputHandler:
         if not isinstance(metadata, dict):
             return {}
         stream = metadata.get("stream")
-        return dict(stream) if isinstance(stream, dict) else {}
+        extracted = dict(stream) if isinstance(stream, dict) else {}
+        vidu_meta = metadata.get("vidu_s3")
+        if isinstance(vidu_meta, dict):
+            model = dict(extracted["model"]) if isinstance(extracted.get("model"), dict) else {}
+            model["vidu_s3"] = dict(vidu_meta)
+            extracted["model"] = model
+            if "frame_start" not in extracted and "frame_start" in vidu_meta:
+                extracted["frame_start"] = vidu_meta["frame_start"]
+        return extracted
 
     @staticmethod
     def _num_video_frames(video: DiffusionPayloadValue) -> int:

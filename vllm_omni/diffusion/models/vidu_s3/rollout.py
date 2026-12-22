@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""State and unit-streaming constants of one Vidu S3 rollout."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+VIDEO_FPS = 24
+AUDIO_SAMPLE_RATE = 48_000
+SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
+
+#: One Avatar speech unit: 0.5 s of 48 kHz mono float32 PCM.
+AVATAR_CHUNK_SAMPLES = AUDIO_SAMPLE_RATE // 2
+#: One Editing rollout opens with 1 camera frame, then consumes 4 frames per unit.
+EDITING_FIRST_UNIT_FRAMES = 1
+EDITING_UNIT_FRAMES = 4
+EDITING_MAX_REFERENCE_IMAGES = 2
+
+#: Interaction modality and payload keys shared by the pipeline and streaming ingress.
+UNIT_KEY = "vidu_s3_unit"
+UNIT_AUDIO_KEY = "audio"
+UNIT_VIDEO_FRAMES_KEY = "video_frames"
+UNIT_REFERENCES_KEY = "references"
+UNIT_PREPARED_KEY = "vidu_s3_unit_prepared"
+UNIT_CONDITION_KEY = "vidu_s3_unit_condition"
+
+RESOLUTION_PRESETS: dict[str, int] = {
+    "384": 384,
+    "512": 512,
+    "768": 768,
+    "360p": 480,
+    "480p": 640,
+    "540p": 720,
+    "720p": 960,
+    "1080p": 1440,
+}
+
+
+@dataclass
+class ViduS3Rollout:
+    seed: int
+    num_frames: int
+    duration: float
+    cond: torch.Tensor
+    prompt_embeds: list[torch.Tensor]
+    prompt_masks: list[torch.Tensor]
+    prompt_starts: list[float]
+    output_rank: bool
+    reference: torch.Tensor | None = None
+    ref_latents: tuple[torch.Tensor, ...] = ()
+    audio_ref: torch.Tensor | None = None
+    speech_cond: torch.Tensor | None = None
+    soundtrack: torch.Tensor | None = None
+    latent_start: int = 0
+    emitted_frames: int = 0
+    timeline_index: int = 0
+    prompt_version: int = 0
+    pending_window: torch.Tensor | None = None
