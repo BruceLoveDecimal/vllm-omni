@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Frame-v5 causal-base Duo duplex plugin with transactional PendingBlock admission."""
+"""Frame-v5 Duo duplex plugin with transactional PendingBlock admission."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from vllm_omni.model_executor.models.duo.frame_v5 import NativeFrameV5Serializer
 from vllm_omni.model_executor.models.duo.media import FRAMES_PER_BLOCK, prepare_camera_frames
 from vllm_omni.model_executor.stage_input_processors.duo import multimodal_payload
 
-CAUSAL_SAMPLING_STAGE, CAUSAL_SAMPLING_STEPS, CAUSAL_FLOW_SHIFT = "causal", 50, 1.0
+CAUSAL_SAMPLING_STAGE, CAUSAL_SAMPLING_STEPS, CAUSAL_FLOW_SHIFT = _b.CAUSAL
 _CONTROL_RE = re.compile(r"<(?:\|[^|]*\||speak|wait|blank|chunk_\d+|emo_[^>]+)>")
 _BIND_KEYS = (
     ("intent_training_protocol_manifest", "protocol_manifest_path"),
@@ -100,18 +100,18 @@ def _check_bias(v: Any) -> float:
     return float(v)
 
 
-def _validate_causal_sampling(opts: Mapping[str, object]) -> tuple[str, int, float]:
-    for pk, ak, exp in _SAMPLING_SPEC:
+def _validate_sampling(opts: Mapping[str, object]) -> tuple[str, int, float]:
+    values = []
+    for pk, ak, default in _SAMPLING_SPEC:
         p, a = opts.get(pk), opts.get(ak)
-        _cfg_req(p is None or a is None or (p == a and type(p) is not bool and type(a) is not bool), f"Conflict {pk}")
-        v = exp if p is None and a is None else (a if p is None else p)
-        ok = (
-            (not isinstance(v, bool) and isinstance(v, (int, float)) and float(v) == exp)
-            if isinstance(exp, float)
-            else (type(v) is type(exp) and v == exp)
-        )
-        _cfg_req(ok, "Requires causal/50/1.0")
-    return CAUSAL_SAMPLING_STAGE, CAUSAL_SAMPLING_STEPS, CAUSAL_FLOW_SHIFT
+        if p is not None and a is not None:
+            same_kind = type(p) is type(a) or (
+                type(default) is float and type(p) in (int, float) and type(a) in (int, float)
+            )
+            _cfg_req(same_kind and p == a, f"Conflict {pk}")
+        values.append(default if p is None and a is None else (a if p is None else p))
+    _cfg_req(_b.matches_schedule(*values), "Requires causal/50/1.0 or dmd/4/5.0")
+    return _b.DMD if values[0] == "dmd" else _b.CAUSAL
 
 
 def _extract_user_text(msg: Mapping[str, object]) -> str:
@@ -199,7 +199,7 @@ class DuoDuplexPlugin(DuplexModelPlugin):
                 _cfg_req(bool(path), "Server must set VLLM_OMNI_DUO_SESSION_CONFIG")
                 opts = await asyncio.to_thread(parse_json_strict, Path(str(path)))
                 _cfg_req(isinstance(opts, dict), "VLLM_OMNI_DUO_SESSION_CONFIG must be a JSON object")
-                _validate_causal_sampling(opts)
+                stage, _, _ = _validate_sampling(opts)
                 if "intent_blank_wait_threshold" in opts:
                     BlankWaitGuard(opts["intent_blank_wait_threshold"])
                 if "intent_question_speak_bias" in opts:
@@ -221,6 +221,7 @@ class DuoDuplexPlugin(DuplexModelPlugin):
                 ok_ref = isinstance(ref, torch.Tensor) and ref.ndim == 4 and ref.shape[:2] == (24, 1)
                 _cfg_req(ok_ref and bool(torch.isfinite(ref).all()), "Invalid reference latent")
                 prof = await asyncio.to_thread(self._validate_worker_config, model_config, tok)
+                _cfg_req(stage != "dmd" or prof == "1.2", "Duo Distill requires Intent 1.2")
                 self.options, self.tokenizer, self.reference, self.processor = opts, tok, ref, proc
                 self.max_rows, self.eos = min(model_config.max_model_len, win), tok.convert_tokens_to_ids("<|im_end|>")
                 self.is_duo_1_2 = self.c2_clock_off = prof == "1.2"
@@ -258,7 +259,7 @@ class DuoDuplexPlugin(DuplexModelPlugin):
     def configure_sampling_params(self, *, runtime_config, defaults):
         from vllm.sampling_params import RequestOutputKind
 
-        stage, steps, shift = _validate_causal_sampling(self.options)
+        stage, steps, shift = _validate_sampling(self.options)
         real_extra = {"realization_sampling_stage": stage, "sampling_steps": steps, "flow_shift": shift}
         params = []
         for sid, val in enumerate(defaults):
@@ -547,7 +548,7 @@ class DuoDuplexPlugin(DuplexModelPlugin):
         )
 
     def _plan_realization_output(self, chunk: _s.DuoChunkState, output):
-        _, steps, _ = _validate_causal_sampling(self.options)
+        _, steps, _ = _validate_sampling(self.options)
         owner = chunk.owner
         assert owner.pending is not None
         mm = multimodal_payload(output)

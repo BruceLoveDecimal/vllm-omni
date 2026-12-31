@@ -170,6 +170,9 @@ def test_invalid_sampling_and_config_rejection():
             pipeline.validate_sampling_schedule(**bad)
     for opts in (
         {"sampling_stage": "dmd"},
+        {"sampling_stage": "dmd", "sampling_steps": 4, "flow_shift": 5.0},
+        {"distill_root": "overlay"},
+        {"checkpoint_id": "Duo-1.2-distill"},
         {"text_graph_buckets": [16, 64]},
         {"shared_graph_buckets": [32, 64]},
         {"kv_reset_chunks": False},
@@ -436,3 +439,40 @@ def test_adaln_cache_equivalence_and_sm120_default(monkeypatch):
         cfg.cache_config = cc_fn(minimax_h3_adaln_offload=True)
         with pytest.raises(ValueError, match="AdaLN offload"), torch.device("meta"):
             transformer.DuoTransformer(cfg)
+
+
+@torch.no_grad()
+def test_dmd_seeded_trajectory_and_clean_barrier():
+    pipe = _make_pipe(sampling_stage="dmd", sampling_steps=4, flow_shift=5.0)
+    cond = _cond(4, 3)
+    with pytest.raises(ValueError, match="loaded adapter"):
+        pipe.prepare_encode(_state(cond, steps=50, extra_args={"sampling_stage": "causal", "flow_shift": 1.0}))
+    st = _state(cond, steps=4)
+    pipe.prepare_encode(st)
+    assert len(st.timesteps) == 5
+    # Independent reference for unit velocity. Draw video before audio at every noise level.
+    rng = torch.Generator().manual_seed(cond.seed)
+    shapes = (cond.sequence.video.shape, cond.sequence.audio.shape)
+
+    def noise():
+        return torch.cat([torch.randn(shape, generator=rng).flatten() for shape in shapes]).view(1, -1)
+
+    times = (0.0, 1 / 16, 1 / 6, 3 / 8)
+    assert pipeline.sampling_grid(4, "dmd", 5.0)[0] == pytest.approx(times, abs=1e-7)
+    expected = noise()
+    for step, time in enumerate(times):
+        expected = expected + (1 - time)
+        if step < 3:
+            t = times[step + 1]
+            expected = t * expected + (1 - t) * noise()
+        pipe.step_scheduler(st, pipe.denoise_step(None, states=[st]))
+        torch.testing.assert_close(st.latents, expected, atol=1e-6, rtol=1e-6)
+        assert not st.extra["realization_ack"]
+    with pytest.raises(RuntimeError, match="mandatory clean"):
+        pipe.post_decode(st)
+    pipe.step_scheduler(st, pipe.denoise_step(None, states=[st]))
+    torch.testing.assert_close(st.latents, expected, atol=1e-6, rtol=1e-6)
+    meta = pipe.post_decode(st).custom_output["metadata"]
+    assert (meta["sampling_stage"], meta["denoise_nfe"], meta["flow_shift"]) == ("dmd", 4, 5.0)
+    assert meta["clean_committed"] and meta["commit_nfe"] == 1
+    pipe.close()

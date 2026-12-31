@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Strict BF16 Realization backbone loader and exported split-QKV causal-base student LoRA."""
+"""Strict BF16 Realization backbone loader and exported split-QKV Realization LoRA."""
 
 from __future__ import annotations
 
@@ -26,7 +26,15 @@ from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
     _reorder_grouped_qkv_to_qkv,
 )
 
-from .bundle import DUO_CAUSAL_BASE_RELEASES, DUO_EXPECTED_LORA_MODULES, DuoBundlePlan, is_hex64
+from .bundle import (
+    CAUSAL,
+    DISTILL_RELEASE,
+    DMD,
+    DUO_CAUSAL_BASE_RELEASES,
+    DUO_EXPECTED_LORA_MODULES,
+    DuoBundlePlan,
+    is_hex64,
+)
 from .kernels import lora_epilogue, packed_lora_epilogue
 
 
@@ -191,9 +199,10 @@ def _local_lora_pairs(
 
 
 def _validate_adapter_metadata(meta: dict[str, str], *, checkpoint_id: str, manifest_sha256: str) -> None:
+    stage, expected_steps, expected_shift = DMD if checkpoint_id == DISTILL_RELEASE else CAUSAL
     req = (
         ("layout", "diffusers_split_qkv"),
-        ("stage", "causal"),
+        ("stage", stage),
         ("rank", "128"),
         ("alpha", "128"),
         ("role_embedding", "false"),
@@ -206,9 +215,11 @@ def _validate_adapter_metadata(meta: dict[str, str], *, checkpoint_id: str, mani
     try:
         steps, shift = int(meta["sampling_steps"]), float(meta["flow_shift"])
     except (KeyError, ValueError) as exc:
-        raise ValueError("Missing or invalid causal sampling_steps/flow_shift adapter metadata") from exc
-    if steps != 50 or not math.isfinite(shift) or shift != 1.0:
-        raise ValueError(f"Adapter causal schedule mismatch: expected (50, 1.0), got ({steps}, {shift})")
+        raise ValueError("Missing or invalid sampling_steps/flow_shift adapter metadata") from exc
+    if steps != expected_steps or not math.isfinite(shift) or shift != expected_shift:
+        raise ValueError(
+            f"Adapter {stage} schedule mismatch: expected ({expected_steps}, {expected_shift}), got ({steps}, {shift})"
+        )
 
 
 @torch.no_grad()
@@ -237,28 +248,31 @@ def load_training_adapter(
             plan.lora_alpha,
             plan.role_embedding,
         )
-    if type(expected_checkpoint_id) is not str or expected_checkpoint_id not in DUO_CAUSAL_BASE_RELEASES:
-        raise ValueError(f"Adapter requires mandatory causal-base checkpoint_id, got {expected_checkpoint_id!r}")
+    if type(expected_checkpoint_id) is not str or expected_checkpoint_id not in (
+        *DUO_CAUSAL_BASE_RELEASES,
+        DISTILL_RELEASE,
+    ):
+        raise ValueError(f"Adapter requires mandatory Duo checkpoint_id, got {expected_checkpoint_id!r}")
     if not is_hex64(expected_manifest_sha256):
         raise ValueError("Adapter requires mandatory 64-hex source_manifest_sha256 binding")
     assert isinstance(expected_manifest_sha256, str)
     if type(rank) is not int or type(alpha) is not int or rank != 128 or alpha != 128 or role_embedding is not False:
-        raise ValueError("Exported causal student requires rank=alpha=128 and role_embedding=False")
+        raise ValueError("Exported Realization adapter requires rank=alpha=128 and role_embedding=False")
     if target_modules is not None and (
         len(target_modules) != 317 or tuple(sorted(target_modules)) != DUO_EXPECTED_LORA_MODULES
     ):
-        raise ValueError("Adapter requires the exact 317 Duo causal logical targets")
+        raise ValueError("Adapter requires the exact 317 Duo logical targets")
 
     grouped: dict[str, list[tuple[str, str]]] = {}
     for target in DUO_EXPECTED_LORA_MODULES:
         if (resolved := _resolve_native_target(target)) is None:
-            raise ValueError(f"Unmapped Duo causal LoRA target: {target}")
+            raise ValueError(f"Unmapped Duo LoRA target: {target}")
         grouped.setdefault(resolved[0], []).append((target, resolved[1]))
     named_mods, qkv = dict(model.named_modules()), {"q": 0, "k": 1, "v": 2}
     modules: dict[str, tuple[nn.Module, list[tuple[str, str]]]] = {}
     for native, items in grouped.items():
         if (mod := named_mods.get(native)) is None or not hasattr(mod, "weight") or mod.weight.ndim != 2:
-            raise ValueError(f"Model does not expose all 317 Duo causal LoRA targets (missing {native})")
+            raise ValueError(f"Model does not expose all 317 Duo LoRA targets (missing {native})")
         modules[native] = (mod, sorted(items, key=lambda it: qkv[it[1]]) if len(items) == 3 else items)
 
     expected = {"role_embeddings.weight"} | {
@@ -299,7 +313,7 @@ def load_training_adapter(
             or role.dtype != torch.float32
             or not torch.isfinite(role).all()
         ):
-            raise ValueError("Invalid student role embedding tensor")
+            raise ValueError("Invalid Realization role embedding tensor")
 
     if merge:
         model._realization_base_loaded = False  # Poison through all mutations so failure cannot retry/double-merge.

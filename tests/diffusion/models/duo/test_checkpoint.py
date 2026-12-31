@@ -46,7 +46,9 @@ def _ccfg(ch: int, **kw) -> dict[str, object]:
     return {"latent_channels": ch, "latents_mean": [0.0] * ch, "latents_std": [1.0] * ch, **kw}
 
 
-def _make_bundle(root: Path, ver: str = "1.2", *, monkeypatch=None, real_dcp: bool = False) -> Path:
+def _make_bundle(
+    root: Path, ver: str = "1.2", *, monkeypatch=None, real_dcp: bool = False, overlay: Path | None = None
+) -> Path:
     name, real = f"Duo-{ver}-causal-base", root / "realization"
     bb, dcp, vd, ad = real / "backbone", real / "dcp", root / "codec/video_vae", root / "codec/audio_vae"
     for d in (bb, dcp, vd, ad):
@@ -58,12 +60,27 @@ def _make_bundle(root: Path, ver: str = "1.2", *, monkeypatch=None, real_dcp: bo
     cfg_b = _wj(bb / "config.json", {"_class_name": "MiniMaxH3DiTModel", **bb_doc})
     idx_b = _wj(bb / "model.safetensors.index.json", {"weight_map": {"rope.inv_freq": "shard.safetensors"}})
     (bb / "shard.safetensors").write_bytes(b"shard")
+    key = "student"
+    if overlay is not None:
+        key, name, real = "generator", "Duo-1.2-distill", overlay / "realization"
+        dcp = real / "dcp"
+        dcp.mkdir(parents=True)
+        _wj(
+            overlay / "release.json",
+            {
+                "name": name,
+                "complete_bundle": False,
+                "schema": "duo-release-v1",
+                "dependency": "inclusionAI/Duo-1.2-causal-base",
+                "realization": "realization",
+            },
+        )
     if real_dcp:
-        sd = {"models.student.role_embeddings.weight": torch.zeros((2, 5376)), "optimizer.step": torch.ones(1)}
+        sd = {f"models.{key}.role_embeddings.weight": torch.zeros((2, 5376)), "optimizer.step": torch.ones(1)}
         for m in bundle_mod.DUO_EXPECTED_LORA_MODULES:
             out_dim = 16 if m.endswith("ff.net.0.proj") else 8
-            sd[f"models.student.{m}.lora_A.default.weight"] = torch.full((128, 8), 0.01)
-            sd[f"models.student.{m}.lora_B.default.weight"] = (
+            sd[f"models.{key}.{m}.lora_A.default.weight"] = torch.full((128, 8), 0.01)
+            sd[f"models.{key}.{m}.lora_B.default.weight"] = (
                 torch.arange(out_dim * 128, dtype=torch.float32).reshape(out_dim, 128) * 1e-4
             )
         save(sd, storage_writer=FileSystemWriter(str(dcp)), no_dist=True)
@@ -124,8 +141,10 @@ def _make_bundle(root: Path, ver: str = "1.2", *, monkeypatch=None, real_dcp: bo
         "inference": {"flow_shift": 1.0, "sampling_steps": 50},
         "files": fmap,
         "identity": {"realization": id_r, "intent": id_i, "codec": id_c},
-        "models": {"student": stu},
+        "models": {key: stu},
     }
+    if overlay is not None:
+        doc.update(stage="dmd", inference={"sampling_steps": 4, "flow_shift": 5.0})
     _wj(real / "complete.json", doc)
     return root
 
@@ -492,3 +511,30 @@ def test_export_cli_positional_parsing(monkeypatch):
     ]
     with pytest.raises(SystemExit):
         export_mod.main(["ckpt", "only_two_args"])
+
+
+def test_distill_overlay_export(tmp_path, monkeypatch):
+    overlay = tmp_path / "distill"
+    base = _make_bundle(tmp_path / "base", monkeypatch=monkeypatch, real_dcp=True, overlay=overlay)
+    out = tmp_path / "generator.safetensors"
+    plan = export_dcp_adapter(base, base / "realization/backbone", out, distill_root=overlay)
+    assert plan.backbone_dir == base / "realization/backbone"
+    assert plan.dcp_dir == overlay / "realization/dcp"
+    assert (plan.stage, plan.sampling_steps, plan.flow_shift) == ("dmd", 4, 5.0)
+    with safe_open(str(out), framework="pt", device="cpu") as src:
+        assert len(src.keys()) == 635
+        meta = src.metadata()
+        assert meta["checkpoint_id"] == "Duo-1.2-distill"
+        kwargs = dict(checkpoint_id=plan.release_name, manifest_sha256=plan.complete_manifest_sha256)
+        ckpt_mod._validate_adapter_metadata(meta, **kwargs)
+        for mismatch in ({"stage": "causal"}, {"sampling_steps": "50"}, {"flow_shift": "1.0"}):
+            with pytest.raises(ValueError):
+                ckpt_mod._validate_adapter_metadata({**meta, **mismatch}, **kwargs)
+
+    old = _make_bundle(tmp_path / "old", "1.0")
+    with pytest.raises(bundle_mod.DuoBundleError, match="distill_base_mismatch"):
+        bundle_mod.resolve_duo_bundle(old, distill_root=overlay)
+    release = overlay / "release.json"
+    _wj(release, {**json.loads(release.read_bytes()), "dependency": "inclusionAI/Duo-1.0-causal-base"})
+    with pytest.raises(bundle_mod.DuoBundleError, match="distill_dependency_mismatch"):
+        bundle_mod.resolve_duo_bundle(base, distill_root=overlay)

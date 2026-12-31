@@ -1,10 +1,10 @@
-# Duo 1.2 (and 1.0) Causal-Base on vLLM-Omni
+# Duo 1.2 Distill and 1.2/1.0 Causal Base on vLLM-Omni
 
 [Duo](https://github.com/inclusionAI/Duo) is a reciprocal audiovisual world model.
-This integration targets the complete BF16 causal-base releases:
+The supported BF16 base releases are
 `inclusionAI/Duo-1.2-causal-base` (primary) and `inclusionAI/Duo-1.0-causal-base`
-(compatibility). Overlay, distilled (DMD), and quantized (FP8/ModelOpt) bundles
-are rejected fail-closed.
+(compatibility). The [Duo 1.2 Distill overlay](https://huggingface.co/inclusionAI/Duo-1.2-distill)
+requires the matching 1.2 base. Quantized bundles are unsupported.
 
 ## Architecture
 
@@ -14,7 +14,7 @@ independently:
 | Stage | Pipeline | Role |
 | --- | --- | --- |
 | 0 — **Intent** | `DuoIntentForConditionalGeneration` | Qwen3-VL-32B (64 layers, hidden 5120, 64Q/8KV) + Intent LoRA (+ pinned `adapters-384.pt` C2 clock on 1.2); emits `<speak>` + text or `<wait>` and hidden states per chunk. |
-| 1 — **Realization** | `DuoPipeline` | BF16 MiniMax-H3 DiT (50 layers, hidden 5376) + rank-128 split-QKV student LoRA (merged at load by default via `merge_adapter=True`; opt-out `merge_adapter=False`); 50 Euler steps (`flow_shift=1.0`) + 1 clean KV commit per block. |
+| 1 — **Realization** | `DuoPipeline` | BF16 MiniMax-H3 DiT (50 layers, hidden 5376) + rank-128 split-QKV LoRA (merged at load by default via `merge_adapter=True`; opt-out `merge_adapter=False`); 50 causal Euler steps or 4 DMD steps followed by one clean KV commit per block. |
 | 2 — **Codec** | `DuoCodecPipeline` | FP32 streaming video VAE + reply-rank-only audio VAE performing low-latency block-local 5-latent video decoding (17 frames @ 24 fps) and 32 kHz stereo PCM aligned to video clock boundaries. |
 
 ## Release layout and adapter export
@@ -40,6 +40,53 @@ python tools/export_duo_causal_adapter.py \
     /path/to/Duo-1.2-causal-base/realization/backbone \
     /path/to/duo12_student_adapter.safetensors
 ```
+
+## Duo 1.2 Distill
+
+Keep the two releases in separate directories. The base provides the FL2VA
+backbone, Intent v2.1.3 with C2, and codecs. Export only the overlay's
+`models.generator` adapter. It replaces the causal student adapter.
+
+```bash
+python tools/export_duo_causal_adapter.py \
+    /path/to/Duo-1.2-causal-base \
+    /path/to/Duo-1.2-causal-base/realization/backbone \
+    /path/to/duo12_generator.safetensors \
+    --distill-root /path/to/Duo-1.2-distill
+```
+
+Add `--check-load` to verify standalone loading on GPU. The tool derives the
+stage and step count from the validated overlay and updates the temporary
+deployment. For Duplex, keep the existing Intent and Codec stages and set
+the following fields on the Realization stage:
+
+```yaml
+model_config:
+  duo:
+    bundle_root: /path/to/Duo-1.2-causal-base
+    distill_root: /path/to/Duo-1.2-distill
+    adapter_path: /path/to/duo12_generator.safetensors
+    sampling_stage: dmd
+    sampling_steps: 4
+    flow_shift: 5.0
+default_sampling_params:
+  num_inference_steps: 4
+```
+
+Set the same schedule in the server-side JSON file referenced by
+`VLLM_OMNI_DUO_SESSION_CONFIG`, alongside the 1.2 Intent and reference settings:
+
+```json
+{
+  "realization_sampling_stage": "dmd",
+  "realization_num_inference_steps": 4,
+  "realization_flow_shift": 5.0
+}
+```
+
+Each of the first three evaluations predicts a clean endpoint and adds
+fresh video and audio noise at the next time. The fourth emits the final
+latents. Codec dispatch still waits for the separate clean KV commit.
 
 ## Standalone Realization single-GPU load check
 

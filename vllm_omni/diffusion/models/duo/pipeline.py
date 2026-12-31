@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Native Omni step pipeline for BF16 causal-base Realization latent blocks."""
+"""Native Omni step pipeline for BF16 Duo Realization latent blocks."""
 
 from __future__ import annotations
 
@@ -19,17 +19,32 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 
 from . import assembly, contracts, paged_cache
 from .attention import RealizationPagedAttentionPlan
-from .bundle import DuoBundlePlan, resolve_duo_bundle, resolve_weights_subfolder
+from .bundle import (
+    CAUSAL,
+    DISTILL_RELEASE,
+    DMD,
+    DuoBundlePlan,
+    matches_schedule,
+    resolve_duo_bundle,
+    resolve_weights_subfolder,
+)
 from .checkpoint import load_training_adapter
 from .contracts import RealizationSequence
 from .kernels import new_kv_finite
 from .paged_cache import RealizationPagedCache, RealizationPagedCachePool
 from .transformer import DuoTransformer
 
-CAUSAL_STAGE, CAUSAL_STEPS, CAUSAL_SHIFT = "causal", 50, 1.0
+CAUSAL_STAGE, CAUSAL_STEPS, CAUSAL_SHIFT = CAUSAL
 _FP32_GRID = torch.linspace(0.0, 1.0, CAUSAL_STEPS + 1, dtype=torch.float32)
 CAUSAL_TIMES: tuple[float, ...] = tuple(_FP32_GRID[:-1].tolist())
 CAUSAL_DTS: tuple[float, ...] = tuple((_FP32_GRID[1:] - _FP32_GRID[:-1]).tolist())
+
+
+# Duo uses noise=0, data=1. DMD predicts the clean endpoint on every evaluation.
+_, DMD_STEPS, DMD_SHIFT = DMD
+_u = torch.linspace(1.0, 0.0, 1001, dtype=torch.float32)[: -1 : 1000 // DMD_STEPS]
+DMD_TIMES = tuple((1 - DMD_SHIFT * _u / (1 + (DMD_SHIFT - 1) * _u)).tolist())
+DMD_DTS = tuple(1.0 - t for t in DMD_TIMES)
 
 
 def _is_unit_real(v: Any) -> bool:
@@ -37,21 +52,22 @@ def _is_unit_real(v: Any) -> bool:
 
 
 def validate_sampling_schedule(*, stage: Any = None, steps: Any = None, shift: Any = None, guidance_scale: Any = None):
-    """Enforce the sole supported causal-base schedule: ('causal', 50, 1.0) with no CFG."""
+    """Only accept released schedules, with no CFG."""
     if guidance_scale is not None and not _is_unit_real(guidance_scale):
         raise ValueError(f"Duo does not support CFG; guidance_scale must be None or 1.0, got {guidance_scale!r}")
-    if stage is not None and (type(stage) is not str or stage != CAUSAL_STAGE):
-        raise ValueError(f"Duo causal-base only supports sampling_stage='causal', got {stage!r}")
-    if steps is not None and (type(steps) is not int or steps != CAUSAL_STEPS):
-        raise ValueError(f"Duo causal-base requires sampling_steps={CAUSAL_STEPS}, got {steps!r}")
-    if shift is not None and not _is_unit_real(shift):
-        raise ValueError(f"Duo causal-base requires flow_shift={CAUSAL_SHIFT}, got {shift!r}")
-    return CAUSAL_STAGE, CAUSAL_STEPS, CAUSAL_SHIFT
+    schedule = (
+        CAUSAL_STAGE if stage is None else stage,
+        CAUSAL_STEPS if steps is None else steps,
+        CAUSAL_SHIFT if shift is None else shift,
+    )
+    if not matches_schedule(*schedule):
+        raise ValueError(f"Expected Duo causal/50/1.0 or dmd/4/5.0, got {schedule!r}")
+    return DMD if stage == "dmd" else CAUSAL
 
 
 def sampling_grid(steps: Any = None, stage: Any = CAUSAL_STAGE, shift: Any = None) -> tuple[tuple[float, ...], ...]:
     validate_sampling_schedule(stage=stage, steps=steps, shift=shift)
-    return CAUSAL_TIMES, CAUSAL_DTS
+    return (DMD_TIMES, DMD_DTS) if stage == "dmd" else (CAUSAL_TIMES, CAUSAL_DTS)
 
 
 def make_time_tensor(values: tuple[float, ...] | list[float], *, device: Any, schedule_key: Any) -> torch.Tensor:
@@ -120,7 +136,7 @@ class DuoPipeline(nn.Module):
         if bad:
             raise ValueError("Duo requires resident step_execution=True without offload, sleep, HWR, or LoRA hooks")
         if quant_config is not None or getattr(od_config, "quantization_config", None) is not None:
-            raise ValueError("Duo causal-base requires BF16 Realization weights")
+            raise ValueError("Duo requires BF16 Realization weights")
 
         self.od_config = od_config
         opts = self.options = dict((od_config.model_config or {}).get("duo", {}))
@@ -160,10 +176,15 @@ class DuoPipeline(nn.Module):
 
         self._bundle_plan: DuoBundlePlan | None = None
         mpath = opts.get("adapter_manifest_path")
+        overlay = opts.get("distill_root")
+        if (stage == "dmd") != (overlay is not None) or (overlay is not None and not opts.get("bundle_root")):
+            raise ValueError("Duo DMD requires both bundle_root and distill_root, causal cannot use an overlay")
+        if overlay is None and opts.get("checkpoint_id") == DISTILL_RELEASE:
+            raise ValueError("Distill requires the DMD schedule")
         plan_root = opts.get("bundle_root") or (Path(mpath).parent if mpath else None)
         if plan_root is not None:
             vh = opts.get("verify_bundle_hashes", True)
-            plan = resolve_duo_bundle(plan_root, verify_hashes=vh, require_duplex_assets=False)
+            plan = resolve_duo_bundle(plan_root, distill_root=overlay, verify_hashes=vh, require_duplex_assets=False)
             if (cid := opts.get("checkpoint_id")) is not None and cid != plan.release_name:
                 raise ValueError(f"Adapter checkpoint_id {cid!r} disagrees with bundle {plan.release_name!r}")
             self._bundle_plan = plan
@@ -291,17 +312,19 @@ class DuoPipeline(nn.Module):
             raise ValueError("Realization epoch is not admitted")
         ex = getattr(state.sampling, "extra_args", None) or {}
         if any(ex.get(k) is not None or getattr(state.sampling, k, None) is not None for k in ("sigmas", "timesteps")):
-            raise ValueError("Duo causal-base does not accept custom sigmas or timesteps overrides")
+            raise ValueError("Duo does not accept custom sigmas or timesteps overrides")
         rs, ps = ex.get("realization_sampling_stage"), ex.get("sampling_stage")
         req_s, s_s = ex.get("sampling_steps"), state.sampling.num_inference_steps
         if (rs is not None and ps is not None and rs != ps) or (req_s is not None and s_s is not None and req_s != s_s):
             raise ValueError("Conflicting Realization sampling_stage or sampling_steps")
         stage, steps, shift = validate_sampling_schedule(
-            stage=rs if rs is not None else ps,
-            steps=s_s if s_s is not None else req_s,
-            shift=ex.get("flow_shift"),
+            stage=rs if rs is not None else (ps if ps is not None else opts["sampling_stage"]),
+            steps=s_s if s_s is not None else (req_s if req_s is not None else opts["sampling_steps"]),
+            shift=ex.get("flow_shift", opts["flow_shift"]),
             guidance_scale=state.sampling.guidance_scale,
         )
+        if stage != opts["sampling_stage"]:
+            raise ValueError("Realization request does not match the loaded adapter schedule")
         grid, dts = sampling_grid(steps, stage, shift)
 
         raw_seq, dev = c.sequence, self.transformer.blocks[0].attn.qkv_proj.weight.device
@@ -376,6 +399,15 @@ class DuoPipeline(nn.Module):
             rng = torch.Generator(device=dev).manual_seed(c.seed % (2**63 - 1))
             video = torch.randn(seq.video.shape, generator=rng, device=dev, dtype=torch.float32)
             audio = torch.randn(seq.audio.shape, generator=rng, device=dev, dtype=torch.float32)
+            # Match the reference RNG stream: initial video/audio, then three independent pairs.
+            if stage == "dmd":
+                state.extra["dmd_noises"] = tuple(
+                    (
+                        torch.randn(video.shape, generator=rng, device=dev, dtype=torch.float32),
+                        torch.randn(audio.shape, generator=rng, device=dev, dtype=torch.float32),
+                    )
+                    for _ in grid[1:]
+                )
             tables, clean_t = self._time_tables(dev, stage, steps, shift, grid)
             bcache = None
             if hasattr(self.transformer, "prepare_block_cache") and not self.transformer.training:
@@ -457,6 +489,10 @@ class DuoPipeline(nn.Module):
                         seq, t_step, cache=sess.cache, commit=False, paged_runtime=rt, validate=False, block_cache=bc
                     )
                     video, audio = seq.video + v.float() * dt, seq.audio + a.float() * dt
+                    if ex["realization_sampling_stage"] == "dmd" and state.step_index + 1 < ex["realization_steps"]:
+                        next_time = DMD_TIMES[state.step_index + 1]
+                        for value, eps in zip((video, audio), ex["dmd_noises"][state.step_index], strict=True):
+                            value.mul_(next_time).add_((1 - next_time) * eps)
                     if not all_ranks_finite(torch.isfinite(video).all() & torch.isfinite(audio).all(), seq.device):
                         raise FloatingPointError("Nonfinite Realization latent")
                 outputs.append(torch.cat((video.flatten(), audio.flatten())).view(1, -1))

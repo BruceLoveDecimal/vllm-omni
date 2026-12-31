@@ -123,7 +123,8 @@ def test_h50_handoff_explicit_key_rollback_and_segment_release(monkeypatch):
     assert cond0.session_id == st.session_id and cond0.block == 0 and cond0.prefix is not None
 
 
-def test_clean_commit_to_codec_and_duplicate_suppression():
+@pytest.mark.parametrize(("stage", "steps", "shift"), [("causal", 50, 1.0), ("dmd", 4, 5.0)])
+def test_clean_commit_to_codec_and_duplicate_suppression(stage, steps, shift):
     from vllm.sampling_params import SamplingParams
 
     plugin = duplex_mod.DuoDuplexPlugin(None)
@@ -140,7 +141,9 @@ def test_clean_commit_to_codec_and_duplicate_suppression():
         plugin.options = bad
         with pytest.raises(DuplexRuntimeConfigError):
             plugin.configure_sampling_params(runtime_config={"max_tokens": 64}, defaults=defs)
-    plugin.options = {}
+    plugin.options = {"sampling_stage": stage, "sampling_steps": steps, "flow_shift": shift}
+    params = plugin.configure_sampling_params(runtime_config={"max_tokens": 64}, defaults=defs)[1]
+    assert params.num_inference_steps == steps and params.extra_args["realization_sampling_stage"] == stage
 
     st = _open(plugin, 0)
     st.reference = torch.zeros(24, 1, 2, 2)
@@ -149,7 +152,7 @@ def test_clean_commit_to_codec_and_duplicate_suppression():
     st.phase = BP.REALIZATION
     plugin.data_plane.bind_state(cid, sess_mod.DuoChunkState(cid, st, 0))
     meta = {"session_id": st.session_id, "fence": 0, "block": 0, "phase": "clean_committed", "clean_committed": True}
-    meta |= {"commit_nfe": 1, "sampling_stage": "causal", "denoise_nfe": 50, "flow_shift": 1.0}
+    meta |= {"commit_nfe": 1, "sampling_stage": stage, "denoise_nfe": steps, "flow_shift": shift}
     pay = {"video_latent": torch.zeros(1, 5, 96), "audio_latent": torch.zeros(1, 58, 32)}
     real_out = Ns(request_id=cid, custom_output={"metadata": meta, "payload": pay})
     plan = plugin.plan_partial_stage_output(None, 1, 0, real_out, None)
@@ -159,7 +162,12 @@ def test_clean_commit_to_codec_and_duplicate_suppression():
     assert blk.session_id == st.session_id and blk.block == 0 and blk.final is True
 
     co = plan.output.custom_output
-    muts: list[tuple[str, str, object]] = [("metadata", "commit_nfe", True), ("metadata", "denoise_nfe", 4)]
+    wrong_steps = 50 if steps == 4 else 4
+    muts: list[tuple[str, str, object]] = [
+        ("metadata", "commit_nfe", True),
+        ("metadata", "denoise_nfe", wrong_steps),
+        ("realization_codec_route", "expected_denoise_nfe", wrong_steps),
+    ]
     muts += [("realization_codec_route", "height", None), ("payload", "video_latent", None)]
     for k, fld, v in muts:
         cand = Ns(

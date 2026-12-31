@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Export Duo 1.2/1.0 causal-base student LoRA from DCP and optionally run standalone load-check."""
+"""Export Duo causal-base or 1.2 Distill LoRA from DCP and optionally run standalone load-check."""
 
 from __future__ import annotations
 
@@ -22,15 +22,22 @@ BACKBONE_ARCH = "DuoPipeline"
 
 
 def export_dcp_adapter(
-    checkpoint: str | Path, backbone: str | Path, output: str | Path, *, verify_hashes: bool = True
+    checkpoint: str | Path,
+    backbone: str | Path,
+    output: str | Path,
+    *,
+    distill_root: str | Path | None = None,
+    verify_hashes: bool = True,
 ) -> DuoBundlePlan:
-    """Validate a Duo causal-base bundle and export all 635 student FP32 LoRA tensors."""
+    """Validate a Duo causal-base bundle and export all 635 Realization FP32 LoRA tensors."""
     import torch
     from safetensors.torch import save_file
     from torch.distributed.checkpoint import FileSystemReader, load
     from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
-    plan = resolve_duo_bundle(checkpoint, verify_hashes=verify_hashes, require_duplex_assets=False)
+    plan = resolve_duo_bundle(
+        checkpoint, distill_root=distill_root, verify_hashes=verify_hashes, require_duplex_assets=False
+    )
     for fname in ("config.json", "model.safetensors.index.json"):
         target = Path(backbone) / fname
         if not target.is_file() or sha256_file(target) != sha256_file(plan.backbone_dir / fname):
@@ -39,7 +46,7 @@ def export_dcp_adapter(
     expected = {"role_embeddings.weight"} | {
         f"{n}.lora_{s}.default.weight" for n in DUO_EXPECTED_LORA_MODULES for s in ("A", "B")
     }
-    prefix, reader = "models.student.", FileSystemReader(plan.dcp_dir)
+    prefix, reader = f"models.{plan.model_key}.", FileSystemReader(plan.dcp_dir)
     selected = {
         k.removeprefix(prefix): v for k, v in reader.read_metadata().state_dict_metadata.items() if k.startswith(prefix)
     }
@@ -92,6 +99,7 @@ def check_realization_load(
     model: str | Path,
     adapter: str | Path,
     *,
+    distill_root: str | Path | None = None,
     deploy_config: str | Path = "vllm_omni/deploy/duo_causal.yaml",
     tensor_parallel_size: int = 1,
     verify_hashes: bool = True,
@@ -103,7 +111,9 @@ def check_realization_load(
 
     if not (adapter_path := Path(adapter)).is_file():
         raise FileNotFoundError(f"adapter not found: {adapter_path}")
-    plan = resolve_duo_bundle(model, verify_hashes=verify_hashes, require_duplex_assets=False)
+    plan = resolve_duo_bundle(
+        model, distill_root=distill_root, verify_hashes=verify_hashes, require_duplex_assets=False
+    )
     deploy = yaml.safe_load(Path(deploy_config).read_text(encoding="utf-8"))
     stages = deploy.get("stages") or []
     if len(stages) != 1 or stages[0].get("stage_id") != 0:
@@ -124,6 +134,7 @@ def check_realization_load(
                     (staged_model / src.name).symlink_to(src)
 
         s0 = stages[0]
+        s0.setdefault("default_sampling_params", {})["num_inference_steps"] = plan.sampling_steps
         s0.update(
             model=str(staged_model),
             model_class_name=BACKBONE_ARCH,
@@ -133,6 +144,7 @@ def check_realization_load(
         )
         s0.setdefault("model_config", {}).setdefault("duo", {}).update(
             bundle_root=str(plan.root.resolve()),
+            distill_root=str(Path(distill_root).resolve()) if distill_root is not None else None,
             verify_bundle_hashes=verify_hashes,
             checkpoint_id=plan.release_name,
             source_manifest_sha256=plan.complete_manifest_sha256,
@@ -161,6 +173,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("checkpoint", type=Path, help="Duo causal-base root, realization/, or realization/dcp/")
     p.add_argument("target", type=Path, help="Backbone dir (export) or existing adapter path (with --check-load)")
     p.add_argument("output", type=Path, nargs="?", help="Output adapter safetensors path when exporting with backbone")
+    p.add_argument("--distill-root", type=Path, help="Duo-1.2-distill overlay root (checkpoint remains the base)")
     p.add_argument("--check-load", action="store_true", help="Verify standalone Realization load after/without export")
     p.add_argument("--deploy-config", default="vllm_omni/deploy/duo_causal.yaml")
     p.add_argument("--tensor-parallel-size", type=int, default=1)
@@ -175,17 +188,24 @@ def main(argv: list[str] | None = None) -> None:
         p.error("backbone and output paths are required unless --check-load is specified")
     try:
         if backbone is not None:
-            export_dcp_adapter(args.checkpoint, backbone, output, verify_hashes=not args.no_verify_hashes)
+            export_dcp_adapter(
+                args.checkpoint,
+                backbone,
+                output,
+                distill_root=args.distill_root,
+                verify_hashes=not args.no_verify_hashes,
+            )
         if args.check_load:
             check_realization_load(
                 args.checkpoint,
                 output,
+                distill_root=args.distill_root,
                 deploy_config=args.deploy_config,
                 tensor_parallel_size=args.tensor_parallel_size,
                 verify_hashes=not args.no_verify_hashes,
             )
     except DuoBundleError as exc:
-        raise SystemExit(f"invalid Duo causal-base bundle: {exc}") from exc
+        raise SystemExit(f"invalid Duo bundle: {exc}") from exc
 
 
 if __name__ == "__main__":

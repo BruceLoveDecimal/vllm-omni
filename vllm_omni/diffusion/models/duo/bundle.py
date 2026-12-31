@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Weight-free total release resolver for Duo 1.2 & 1.0 causal-base bundles."""
+"""Weight-free total release resolver for Duo 1.0/1.2 causal bundles and the 1.2 Distill overlay."""
 
 from __future__ import annotations
 
@@ -87,6 +87,20 @@ _SPECS: Mapping[str, tuple[str, str, str, str, str | None]] = MappingProxyType(
     }
 )
 DUO_CAUSAL_BASE_RELEASES: tuple[str, ...] = tuple(_SPECS)
+DISTILL_RELEASE = "Duo-1.2-distill"
+CAUSAL = ("causal", 50, 1.0)
+DMD = ("dmd", 4, 5.0)
+
+
+def matches_schedule(stage: object, steps: object, shift: object) -> bool:
+    return (
+        type(stage) is str
+        and type(steps) is int
+        and type(shift) in (int, float)
+        and (stage, steps, shift) in (CAUSAL, DMD)
+    )
+
+
 _GEOM_SPEC = {k: list(v) if k == "patch_size" else v for k, v in DUO_EXPECTED_GEOMETRY.items()}
 
 
@@ -117,8 +131,16 @@ class DuoBundlePlan:
     codec_weights_sha256: Mapping[str, str]
     file_digests: Mapping[str, str]
     plan_fingerprint: str
-    stage, sampling_steps, flow_shift, lora_rank, lora_alpha, role_embedding = "causal", 50, 1.0, 128, 128, False
+    stage: str
+    sampling_steps: int
+    flow_shift: float
+    lora_rank, lora_alpha, role_embedding = 128, 128, False
+
     geometry = DUO_EXPECTED_GEOMETRY
+
+    @property
+    def model_key(self) -> str:
+        return "generator" if self.stage == "dmd" else "student"
 
     @property
     def weights_dir(self) -> Path:
@@ -249,9 +271,13 @@ def validate_codec_config(config_path: Path, expected_channels: int | None = Non
 
 
 def resolve_duo_bundle(
-    root: str | Path, *, verify_hashes: bool = True, require_duplex_assets: bool = True
+    root: str | Path,
+    *,
+    distill_root: str | Path | None = None,
+    verify_hashes: bool = True,
+    require_duplex_assets: bool = True,
 ) -> DuoBundlePlan:
-    """Resolve and strictly validate a Duo 1.2 or 1.0 ``causal-base`` bundle."""
+    """Validate shared assets from the base and the selected Realization checkpoint."""
     broot = Path(root)
     if not (broot / "release.json").is_file():
         if (broot / "complete.json").is_file() and (broot.parent / "release.json").is_file():
@@ -280,10 +306,33 @@ def resolve_duo_bundle(
     ver, proto_sha, intent_sha, exp_layout, c2_file = spec
 
     rdir = relp(broot, "realization")
-    cp = relp(rdir, "complete.json")
+    bb = relp(rdir, "backbone")
+    stage, steps, shift = CAUSAL
+    key = "student"
+    if distill_root is not None:
+        _ok(ver == "1.2", "distill_base_mismatch", rp, "Duo-1.2-causal-base", name)
+        overlay = Path(distill_root)
+        overlay_rp = safe_rel(overlay, "release.json")
+        _check(
+            parse_json_strict(overlay_rp),
+            {
+                "name": DISTILL_RELEASE,
+                "complete_bundle": False,
+                "dependency": f"inclusionAI/{name}",
+                "schema": "duo-release-v1",
+                "realization": "realization",
+            },
+            overlay_rp,
+            "distill_dependency_mismatch",
+        )
+        rdir = safe_rel(overlay, "realization")
+        name, key = DISTILL_RELEASE, "generator"
+        stage, steps, shift = DMD
+
+    cp = safe_rel(rdir, "complete.json")
     m = _check(parse_json_strict(cp), {}, cp)
     models = _check(m.get("models"), {}, cp)
-    _ok(set(models) == {"student"}, "model_key_mismatch", cp, ["student"], sorted(models))
+    _ok(set(models) == {key}, "model_key_mismatch", cp, [key], sorted(models))
 
     def _walk(dotted: str, miss_code: str) -> Any:
         cur, parts = m, dotted.split(".")
@@ -310,12 +359,12 @@ def resolve_duo_bundle(
         ("release.name", name, "release_mismatch"),
         ("release.realization_storage", "dcp", "unsupported_storage"),
         ("format", "duo-release-dcp-v1", "unsupported_format"),
-        ("stage", "causal", "unsupported_stage"),
-        ("inference", {"sampling_steps": 50, "flow_shift": 1.0}, "sampling_mismatch"),
-        ("models.student.mode", "lora", "mode_mismatch"),
-        ("models.student.role_embedding", False, "invalid_role_embedding"),
-        ("models.student.decfg", decfg_exp, "invalid_decfg"),
-        ("models.student.storage.format", "dcp", "unsupported_storage"),
+        ("stage", stage, "unsupported_stage"),
+        ("inference", {"sampling_steps": steps, "flow_shift": shift}, "sampling_mismatch"),
+        (f"models.{key}.mode", "lora", "mode_mismatch"),
+        (f"models.{key}.role_embedding", False, "invalid_role_embedding"),
+        (f"models.{key}.decfg", decfg_exp, "invalid_decfg"),
+        (f"models.{key}.storage.format", "dcp", "unsupported_storage"),
         (
             "identity.realization",
             {"condition_dropout": 0.0, "role_embedding": False, "mode": "lora"},
@@ -325,14 +374,14 @@ def resolve_duo_bundle(
         ("identity.intent.adapter_weights", {"adapter_model.safetensors": intent_sha}, "invalid_intent_identity"),
         ("identity.codec", {**_CODEC_SCALARS, "frame_spans": [1, 4, 4, 4, 4]}, "invalid_codec_identity"),
         ("identity.codec.weights", cw_exp, "invalid_digest"),
-        ("models.student.lora", {"rank": 128, "alpha": 128}, "invalid_lora_config"),
-        ("models.student.base.format", "original_duo", "invalid_base_format"),
-        ("models.student.base.path", "backbone", "invalid_base_path"),
-        ("models.student.base", {"config_sha256": is_hex64, "index_sha256": is_hex64}, "invalid_digest"),
+        (f"models.{key}.lora", {"rank": 128, "alpha": 128}, "invalid_lora_config"),
+        (f"models.{key}.base.format", "original_duo", "invalid_base_format"),
+        (f"models.{key}.base.path", "backbone", "invalid_base_path"),
+        (f"models.{key}.base", {"config_sha256": is_hex64, "index_sha256": is_hex64}, "invalid_digest"),
     ):
         _check(_walk(path_k, code), exp, cp, code)
 
-    entry = models["student"]
+    entry = models[key]
     if (g := m["inference"].get("guidance_scale")) is not None:
         _check(g, 1.0, cp, "invalid_guidance")
     _ok(m["identity"]["realization"].get("quantization") is None, "unsupported_quantized_bundle", cp, None)
@@ -353,10 +402,10 @@ def resolve_duo_bundle(
         assert type(sz) is int
         _ok(sz >= 0, "invalid_file_size", cp, ">= 0", sz)
         _check(sha, is_hex64, cp, "invalid_digest")
-        vf(relp(rdir, rel), sha, sz)
+        vf(safe_rel(rdir, rel), sha, sz)
         digests[rel] = sha
 
-    bb, base = relp(rdir, "backbone"), entry["base"]
+    base = entry["base"]
     bb_cfg, idxp = relp(bb, "config.json"), relp(bb, "model.safetensors.index.json")
     vf(bb_cfg, base["config_sha256"])
     vf(idxp, base["index_sha256"])
@@ -365,7 +414,7 @@ def resolve_duo_bundle(
     _ok(bool(wmap), "invalid_geometry", idxp, "non-empty weight_map", wmap)
     for srel in sorted(set(wmap.values())):
         _ok(relp(bb, srel).is_file(), "missing_file", bb / str(srel), srel, "missing")
-    dcp_dir = relp(rdir, "dcp")
+    dcp_dir = safe_rel(rdir, "dcp")
     _ok(dcp_dir.is_dir(), "missing_file", dcp_dir, "realization/dcp", "missing")
 
     cw_src = m["identity"]["codec"]["weights"]
@@ -418,6 +467,9 @@ def resolve_duo_bundle(
         MappingProxyType(cweights),
         MappingProxyType(digests),
         plan_fp,
+        stage,
+        steps,
+        shift,
     )
 
 
